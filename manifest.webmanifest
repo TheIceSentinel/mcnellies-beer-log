@@ -1,7 +1,7 @@
 {
-  "name": "McNellie's Beer Log",
-  "short_name": "Beer Log",
-  "description": "James and Rachel's McNellie's beer challenge log",
+  "name": "McNellie's Centennial Club",
+  "short_name": "Centennial Club",
+  "description": "James and Rachel's McNellie's Centennial Club tracker",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

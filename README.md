@@ -1,6 +1,6 @@
-# McNellie's Beer Log (alpha)
+# McNellie's Centennial Club (alpha)
 
-A phone-first web app for James and Rachel's McNellie's beer challenge.
+A phone-first web app for James and Rachel's run at McNellie's Centennial Club (100, 200 and 300 different beers).
 It reads and writes the "McNellies Challenge" Google Sheet through an Apps Script web app.
 
 - `index.html`, `css/`, `js/`: the app (served by GitHub Pages)
