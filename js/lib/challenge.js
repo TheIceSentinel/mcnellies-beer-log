@@ -8,7 +8,9 @@ export const TIERS = [
   { count: 300, reward: 'A mug' }
 ];
 
-const IGNORE_BREWERIES = new Set(['blend']); // old *BLEND* rows are beer mixes, which don't count
+// *BLEND* rows are beer mixes. They count toward the Centennial Club, but they're never
+// matched to a menu beer (the menu's own beer mixes aren't in the beer list).
+const IGNORE_BREWERIES = new Set(['blend']);
 
 /** Must match normalize_() in the backend's Code.gs. */
 export function normalize(s) {
@@ -141,14 +143,13 @@ export function matchHistoryToMenu(history, menu, aliases = []) {
 
 /**
  * Distinct beers a drinker has logged, for the Centennial Club count.
- * Repeats (Orval twice) and beer mixes don't count. Confirmed aliases merge
+ * Repeats (Orval twice) count once; beer mixes count like any beer. Confirmed aliases merge
  * spelling variants that point at the same menu item.
  */
 export function distinctBeerCount(history, aliases = []) {
   const resolve = sameResolver(aliases);
   const seen = new Set();
   for (const h of history) {
-    if (IGNORE_BREWERIES.has(normalize(h.brewery))) continue;
     seen.add(resolve(historyKey(h)).key);
   }
   return seen.size;
@@ -179,7 +180,6 @@ export function findRepeats(history, aliases = []) {
   const resolve = sameResolver(aliases);
   const groups = new Map();
   for (const h of history) {
-    if (IGNORE_BREWERIES.has(normalize(h.brewery))) continue;
     const { key: gk, alias } = resolve(historyKey(h));
     if (!groups.has(gk)) groups.set(gk, []);
     groups.get(gk).push({ ...h, alias });
@@ -199,7 +199,7 @@ export function findRepeats(history, aliases = []) {
 export function possibleRepeats(history, aliases = []) {
   const resolve = sameResolver(aliases);
   const decided = new Set(aliases.map(a => `${normalize(a.historyBrewery)}|${normalize(a.historyName)}>${a.menuKey}`));
-  const rows = history.filter(h => !h.pending && !IGNORE_BREWERIES.has(normalize(h.brewery)))
+  const rows = history.filter(h => !h.pending)
     .slice().sort((a, b) => a.date.localeCompare(b.date));
   const bare = (b) => normalize(b).replace(/\b(brewing|brewery|co|company|s)\b/g, '').replace(/ /g, '');
   const out = [], seenPair = new Set();
