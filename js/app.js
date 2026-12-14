@@ -364,9 +364,13 @@ function pickBeer() {
   const who = state.who || 'Both';
   const targets = targetsOf(who);
   const dv = derived();
-  const exclude = new Set(state.picked);
-  let p = pickForMe(state.data.menu, dv.tried, targets, exclude);
-  if (!p && state.picked.length) { state.picked = []; p = pickForMe(state.data.menu, dv.tried, targets); }
+  const menu = state.data.menu;
+  // history rows already matched to a menu item use that item's flavor family
+  const matched = new Map();
+  for (const dr of targets) for (const [key, h] of dv.tried[dr]) matched.set(h, menu.find(m => m.key === key));
+  const opts = { history: dv.history, menuFor: (h) => matched.get(h) ?? menuItemFor(menu, h.brewery, h.name) ?? undefined };
+  let p = pickForMe(menu, dv.tried, targets, { ...opts, exclude: new Set(state.picked) });
+  if (!p && state.picked.length) { state.picked = []; p = pickForMe(menu, dv.tried, targets, opts); }
   if (!p) return toast('Nothing left to pick. You’ve had it all!');
   state.picked.push(p.item.key);
   state.pick = { ...p, forWho: who === 'Both' ? 'both of you' : who };
@@ -502,7 +506,7 @@ function viewLog(dv) {
       <section class="stack-sm">
         <div class="label-row"><label class="label" for="q">From the December menu</label>
           <button type="button" class="pill" data-action="pickme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l8 10h4M4 17h4l2.5-3M14 7h6M17 4l3 3-3 3M17 14l3 3-3 3"/></svg>${state.pick ? 'Pick again' : 'Pick for me'}</button></div>
-        ${state.pick ? `<p class="note">Picked for ${esc(state.pick.forWho)}: ${esc(state.pick.style || 'something new')}${state.pick.share ? ` is ${state.pick.share}% of what you’ve had` : ''}.</p>` : ''}
+        ${state.pick ? `<p class="note">Picked for ${esc(state.pick.forWho)}: ${esc(state.pick.reason)}.</p>` : ''}
         <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
           <input id="q" type="search" placeholder="Beer, brewery or style" value="${esc(state.q)}" autocomplete="off" enterkeyhint="search"></div>
       </section>

@@ -83,36 +83,138 @@ export function currentSpecials(specials, today) {
   return { now, soon };
 }
 
+/* ---------- Pick for me ---------- */
+
+// How much each rating pulls toward (or away from) a style or brewery.
+// A beer with no rating still counts a little: you chose it and didn't mark it down.
+const GHOSTS = 6;
+export const RATING_SCORE = { love: 3, like: 1.5, '': 0.3, dislike: -1.5, hate: -3 };
+
+// Keyword guesses for beers that aren't on this month's menu, using McNellie's own
+// flavor families. Checked in order, so "Grapefruit IPA" is Aromatic & Bitter, not fruit.
+const FAMILY_WORDS = [
+  ['Tart & Funky', /\b(sour|gose|berliner|lambic|kriek|tart|tartlandia|brett|wild ale|flanders|rouge)\b/],
+  ['Dark & Roasty', /\b(stout|porter|schwarz|baltic|darkness|black butte)\b/],
+  ['Aromatic & Bitter', /\b(ipa|dipa|pale ale|hazy|hop|hoppy|tdhipa)\b/],
+  ['Belgian Artistry', /\b(tripel|trippel|triple|quad|dubbel|wit|witbier|saison|abbey|trappist|belgian|ephemere|fin du monde|kwak|tremens|deliria|delirium|chimay|orval|rochefort)\b/],
+  ['Cider', /\b(cider|perry|pearsecco)\b/],
+  ['Seltzer', /\b(seltzer|white claw|high noon|nutrl|long drink)\b/],
+  ['Fruit Beers', /\b(radler|shandy|fruit|raspberry|blackberry|strawberry|blueberry|cherry|peach|mango|grapefruit|lemon|lime|watermelon|apricot|passion ?fruit|guava|kiwi|banana|tangerine|citrus|hibiscus|pineapple|cassis|peche|pomme|framboise|melon|coconut)\b/],
+  ['Malty & Toasty', /\b(oktoberfest|octoberfest|marzen|festbier|amber|bock|dunkel|dunkelweiss|scottish|brown|red|vienna|pumpkin|irish ale|munich|altbier|rye|barleywine|old ale)\b/],
+  ['Light & Refreshing', /\b(lager|pils|pilsner|pilsener|kolsch|wheat|hefeweizen|hefe|weizen|blonde|golden|light|lite|helles|cream ale|ultra|banquet|mexican)\b/]
+];
+const plain = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9 ]+/g, ' ');
+
+// Too few ciders get logged to judge them alone, so their ratings pool with fruit beers.
+const TASTE_GROUP = { Cider: 'Fruit Beers' };
+const tasteKey = (fam) => TASTE_GROUP[fam] || fam;
+
+/** McNellie's flavor family for a menu item or a history row (brewery + name). */
+export function flavorFamily(item) {
+  if (item?.category) return item.category;
+  if (/cider/i.test(item?.style || '')) return 'Cider';
+  if (/seltzer/i.test(item?.style || '')) return 'Seltzer';
+  const text = ` ${plain(item?.brewery)} ${plain(item?.name)} `;
+  for (const [fam, re] of FAMILY_WORDS) if (re.test(text)) return fam;
+  return '';
+}
+
 /**
- * Picks an untried beer, weighted toward the styles these drinkers have tried most.
- * tried: Map<menuKey, row> per drinker; targets: drinkers who must not have had it.
- * exclude: keys already suggested this round. rand is injectable for tests.
- * Returns { item, style, share } or null.
+ * What each drinker thinks of each flavor family and brewery, from every logged beer
+ * and its rating. Smoothed toward neutral so one beer doesn't decide a whole style.
+ * history: { drinker: [{brewery, name, rating}] }; menuFor: (row) => menu item or undefined.
  */
-export function pickForMe(menu, tried, targets, exclude = new Set(), rand = Math.random) {
-  const styleCounts = new Map();
-  let total = 0;
-  for (const dr of targets) {
-    for (const key of tried[dr].keys()) {
-      const item = menu.find(m => m.key === key);
-      const style = item?.category;
-      if (!style) continue;
-      styleCounts.set(style, (styleCounts.get(style) ?? 0) + 1);
-      total++;
+export function tasteProfile(history, drinkers, menuFor = () => undefined) {
+  const profile = {};
+  for (const dr of drinkers) {
+    const fam = new Map(), brew = new Map();
+    let all = 0, count = 0;
+    for (const h of history[dr] || []) {
+      if (/^\*?blend\*?$/i.test(String(h.brewery).trim())) continue;
+      const s = RATING_SCORE[h.rating || ''] ?? 0;
+      const f = tasteKey(flavorFamily(menuFor(h) || h));
+      const b = plain(h.brewery).trim();
+      const add = (m, k) => { if (!k) return; const v = m.get(k) || { sum: 0, n: 0, love: 0, like: 0, dislike: 0, hate: 0 }; v.sum += s; v.n++; if (h.rating) v[h.rating]++; m.set(k, v); };
+      add(fam, f); add(brew, b);
+      all += s; count++;
     }
+    // Score is relative to this drinker's own average, so it means "likes this more
+    // (or less) than usual". A few average "ghost" beers are mixed in, so a style
+    // tried once or twice stays close to neutral.
+    const mean = count ? all / count : 0;
+    const finish = (m) => { for (const v of m.values()) v.score = (v.sum + GHOSTS * mean) / (v.n + GHOSTS) - mean; return m; };
+    profile[dr] = { family: finish(fam), brewery: finish(brew) };
   }
+  return profile;
+}
+
+/**
+ * Picks a beer nobody in `targets` has had, weighted by how they've rated that
+ * flavor family and that brewery. Styles you love come up far more often; styles
+ * you've marked down still appear now and then, so there's room to be surprised.
+ * Picking for both: a style one of you dislikes is held back even if the other loves it.
+ * opts: { exclude: Set of keys already suggested, rand, history, menuFor }.
+ * Returns { item, style, reason } or null.
+ */
+export function pickForMe(menu, tried, targets, opts = {}) {
+  const { exclude = new Set(), rand = Math.random, history = {}, menuFor } = opts;
+  const prof = tasteProfile(history, targets, menuFor);
   const pool = menu.filter(m => !exclude.has(m.key)
     && m.section !== 'Non-Alcoholics'
+    && flavorFamily(m) !== 'Seltzer' // it's a beer picker
     && targets.every(dr => !tried[dr].has(m.key)));
   if (!pool.length) return null;
-  const weight = (m) => 1 + 4 * ((styleCounts.get(m.category) ?? 0) / Math.max(1, total)) * 10;
-  const weights = pool.map(weight);
-  let r = rand() * weights.reduce((a, b) => a + b, 0);
+
+  const scoreFor = (m) => {
+    const fam = flavorFamily(m);
+    const b = plain(m.brewery).trim();
+    const famS = targets.map(dr => prof[dr].family.get(tasteKey(fam))?.score ?? 0);
+    const brewS = targets.map(dr => prof[dr].brewery.get(b)?.score ?? 0);
+    const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+    // for two people, lean toward the less happy one
+    const famScore = targets.length > 1 ? 0.5 * avg(famS) + 0.5 * Math.min(...famS) : famS[0];
+    const brewScore = targets.length > 1 ? 0.5 * avg(brewS) + 0.5 * Math.min(...brewS) : brewS[0];
+    return { fam, b, famScore, brewScore };
+  };
+  const scored = pool.map(m => ({ m, ...scoreFor(m) }));
+  // Step 1: choose a flavor family by how it's been rated. The square root keeps a
+  // big family (the menu has a lot of IPAs) from crowding out a small favorite.
+  const fams = new Map();
+  for (const s of scored) { const g = fams.get(s.fam) || { score: s.famScore, list: [] }; g.list.push(s); fams.set(s.fam, g); }
+  const famList = [...fams.values()];
+  const g = famList[weighted(famList, f => Math.exp(3 * clamp(f.score)) * Math.sqrt(f.list.length), rand)];
+  // Step 2: within it, lean toward breweries that have treated you well.
+  const pick = g.list[weighted(g.list, s => Math.exp(2 * clamp(s.brewScore)), rand)];
+  return { item: pick.m, style: pick.fam, reason: pickReason(pick, targets, prof) };
+}
+
+const clamp = (x) => Math.max(-1.5, Math.min(1.5, x));
+function weighted(list, w, rand) {
+  const ws = list.map(w);
+  let r = rand() * ws.reduce((a, b) => a + b, 0);
   let i = 0;
-  for (; i < pool.length - 1; i++) { r -= weights[i]; if (r <= 0) break; }
-  const item = pool[i];
-  const share = total ? Math.round(100 * (styleCounts.get(item.category) ?? 0) / total) : 0;
-  return { item, style: item.category, share };
+  for (; i < list.length - 1; i++) { r -= ws[i]; if (r <= 0) break; }
+  return i;
+}
+
+function pickReason(pick, targets, prof) {
+  const who = targets.length > 1 ? 'you both' : 'you';
+  const tally = (key, map) => targets.reduce((t, dr) => {
+    const v = prof[dr][map].get(key);
+    if (v) { t.love += v.love; t.like += v.like; t.down += v.dislike + v.hate; t.n += v.n; }
+    return t;
+  }, { love: 0, like: 0, down: 0, n: 0 });
+  const brewName = pick.m.brewery;
+  if (pick.brewScore > 0.25) {
+    const t = tally(pick.b, 'brewery');
+    return `${who} have rated ${brewName} well (${t.love ? `${t.love} ❤️ ` : ''}${t.like} 👍 over ${t.n} beers)`;
+  }
+  if (!pick.fam) return 'something different to try';
+  const t = tally(tasteKey(pick.fam), 'family');
+  const label = TASTE_GROUP[pick.fam] ? `${pick.fam} (rated with ${TASTE_GROUP[pick.fam].toLowerCase()})` : pick.fam;
+  if (pick.famScore > 0.12 && t.n >= 4) return `${label} is a favorite: ${t.love ? `${t.love} ❤️, ` : ''}${t.like} 👍 out of ${t.n} beers`;
+  if (pick.famScore < -0.12 && t.n >= 4) return `a wildcard: ${label} hasn’t been a hit (${t.down} 👎 of ${t.n}), but this one is new`;
+  return t.n >= 4 ? `${label}: ${t.n} tried, mixed reviews` : `${label}: a style ${who} haven’t explored much`;
 }
 
 export const normalizeName = normalize;
