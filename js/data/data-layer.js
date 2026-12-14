@@ -13,7 +13,10 @@
 //   logEntries(entries: Entry[]): Promise<{ results: { id, status: 'saved'|'duplicate' }[] }>
 //                                             // Entry = { id, who: 'James'|'Rachel'|'Both', date, brewery, name, menuKey? }
 //   saveAlias(alias: Alias): Promise<{ alias, status: 'created'|'updated' }>
+//   editEntries(changes: Change[]): Promise<{ results }>    // Change = { drinker, row, expect: {date, brewery, name}, set: {date, brewery, name} }
+//   deleteEntries(changes: Change[]): Promise<{ results }>  // same, without set; at most one change per drinker
 // }
+// 'conflict' means the row in storage no longer matches "expect": reload and ask again.
 //
 // Errors are thrown as DataError. code 'network' means the request never got an
 // answer (offline, timeout): the outbox keeps the entry and retries later.
@@ -42,6 +45,8 @@ export class SheetsAdapter {
   load() { return this.#call('bootstrap', {}); }
   logEntries(entries) { return this.#call('log', { entries }); }
   saveAlias(alias) { return this.#call('alias', { alias }); }
+  editEntries(changes) { return this.#call('edit', { changes }); }
+  deleteEntries(changes) { return this.#call('delete', { changes }); }
 
   async #call(action, payload, retried = false) {
     const idToken = await this.getIdToken({ fresh: retried });

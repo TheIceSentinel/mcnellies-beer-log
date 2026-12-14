@@ -2,6 +2,7 @@ import { CONFIG } from './config.js';
 import { SheetsAdapter, newEntryId } from './data/data-layer.js';
 import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, promptSilently, signOut } from './auth.js';
 import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats } from './lib/challenge.js';
+import { barNight, stdDrinks, menuItemFor, parseSpecials, currentSpecials, pickForMe } from './lib/extras.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
 const store = {
@@ -19,7 +20,8 @@ const state = {
   lastSync: store.get('lastSync', 0),
   view: store.get('view', 'log'),
   who: store.get('who', null),
-  q: '', selectedKey: null, date: today(), manual: false,
+  q: '', selectedKey: null, date: barNight(), manual: false, pick: null, picked: [],
+  edit: null, editConfirm: false, editBusy: false,
   ntWho: 'Both', ntSection: 'All',
   histWho: 'Both', histQ: '', histLimit: 120,
   syncing: false, error: null, undo: null
@@ -164,11 +166,11 @@ function logSelected() {
     brewery = item.brewery; name = item.name; key = item.key;
   }
   const who = state.who || 'Both';
-  const entry = { id: newEntryId(), who, date: state.date || today(), brewery, name, menuKey: key, createdAt: Date.now() };
+  const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, createdAt: Date.now() };
   state.outbox.push(entry);
   persist();
   state.undo = { id: entry.id, until: Date.now() + UNDO_MS };
-  state.selectedKey = null; state.q = ''; state.manual = false;
+  state.selectedKey = null; state.q = ''; state.manual = false; state.pick = null; state.picked = [];
   toast(`Logged ${name} for ${who === 'Both' ? 'both of you' : who}`, true);
   scheduleSync(UNDO_MS + 200);
   render();
@@ -285,12 +287,190 @@ function searchResults(dv) {
   }).join('');
 }
 
+/* ---------- specials, tonight, pick for me ---------- */
+function specialsBlock(dv) {
+  const today = barNight();
+  const { now, soon } = currentSpecials(parseSpecials(state.data.menu, today), today);
+  const list = [...now.map(s => ({ ...s, when: s.kind === 'Pint Night' ? 'Tonight' : `Through ${fmtDate(s.end).replace(/, \d{4}$/, '')}` })),
+    ...soon.map(s => ({ ...s, when: `Starts ${fmtDate(s.start).replace(/, \d{4}$/, '')}` }))];
+  if (!list.length) return '';
+  return `<section class="stack-sm" aria-label="Specials"><span class="label">Specials</span>${list.map(s => {
+    const untried = drinkers().filter(dr => !dv.tried[dr].has(s.item.key));
+    const tag = untried.length === drinkers().length ? 'New to both of you' : untried.length ? `New to ${untried.join(' & ')}` : 'You’ve both had it';
+    return `<button type="button" class="special" data-action="special" data-key="${esc(s.item.key)}">
+      <span class="sp-kind">${esc(s.kind)} · ${esc(s.when)}</span>
+      <span class="pick-top"><span class="beer">${esc(s.item.brewery)} ${esc(s.item.name)}</span><span class="price">${esc(s.price || s.item.price || '')}</span></span>
+      <span class="badges"><span class="badge ${untried.length ? 'good' : 'muted'}">${esc(tag)}</span></span>
+    </button>`;
+  }).join('')}</section>`;
+}
+
+function tonightEntries(dv) {
+  const night = barNight();
+  return drinkers().map(dr => {
+    const rows = dv.history[dr].filter(h => h.date === night).map(h => {
+      const item = menuItemFor(state.data.menu, h.brewery, h.name);
+      return { ...h, item, std: stdDrinks(item) };
+    });
+    const known = rows.filter(r => r.std != null);
+    return { dr, rows, std: known.reduce((a, r) => a + r.std, 0), unknown: rows.length - known.length };
+  });
+}
+
+function tonightCard(dv) {
+  const t = tonightEntries(dv);
+  const n = t.reduce((a, x) => a + x.rows.length, 0);
+  const summary = t.map(x => `${x.dr} ${x.rows.length}${x.rows.length ? ` · ${x.std.toFixed(1)} std${x.unknown ? '+' : ''}` : ''}`).join('   ');
+  return `<button type="button" class="linkcard" data-action="go" data-val="tonight">
+    <span class="lc-text"><span class="lc-title">Tonight${n ? '' : ': nothing logged yet'}</span><span class="lc-sub">${esc(summary)}</span></span>
+    <span class="lc-go">View<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></span>
+  </button>`;
+}
+
+function viewTonight(dv) {
+  const t = tonightEntries(dv);
+  return `<div class="pad stack">
+    <div class="title-row"><h2>Tonight</h2><button type="button" class="linkish" data-action="go" data-val="log">Back to log</button></div>
+    <p class="lede">${esc(fmtDate(barNight(), true))}. Anything logged before 4 a.m. counts toward the night before.</p>
+    ${t.map(x => `
+      <h3 class="group">${esc(x.dr)} · ${x.rows.length} beer${x.rows.length === 1 ? '' : 's'} · ${x.std.toFixed(1)} standard drinks${x.unknown ? ` + ${x.unknown} with no pour size on the menu` : ''}</h3>
+      ${x.rows.length ? `<ul class="rows">${x.rows.map(r => `<li class="row">
+        <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${esc(r.brewery)}${r.item?.abv ? ` · ${esc(r.item.abv)}%` : ''}${r.item?.volumeOz ? ` · ${esc(parseFloat(r.item.volumeOz))} oz` : ''}</span></div>
+        <span class="std">${r.std == null ? '?' : r.std.toFixed(1)}</span>
+        ${r.pending ? '<span class="badge warn">Waiting</span>' : ''}</li>`).join('')}</ul>` : '<p class="empty">Nothing yet.</p>'}`).join('')}
+    <p class="lede small">A US standard drink is 0.6 fl oz of pure alcohol, so a 16 oz pour at 5% is 1.3. Smaller traditional glassware has no size on the menu, so those beers show “?”.</p>
+  </div>`;
+}
+
+function pickBeer() {
+  const who = state.who || 'Both';
+  const targets = targetsOf(who);
+  const dv = derived();
+  const exclude = new Set(state.picked);
+  let p = pickForMe(state.data.menu, dv.tried, targets, exclude);
+  if (!p && state.picked.length) { state.picked = []; p = pickForMe(state.data.menu, dv.tried, targets); }
+  if (!p) return toast('Nothing left to pick. You’ve had it all!');
+  state.picked.push(p.item.key);
+  state.pick = { ...p, forWho: who === 'Both' ? 'both of you' : who };
+  state.selectedKey = p.item.key;
+  state.q = p.item.name;
+  state.manual = false;
+  render();
+}
+
+/* ---------- fix or delete ---------- */
+function openEdit(i) {
+  const refs = state.histRefs?.[i];
+  if (!refs) return;
+  const f = refs[0];
+  state.edit = { refs: refs.map(r => ({ ...r, on: true })), date: f.date, brewery: f.brewery, name: f.name };
+  state.editConfirm = false;
+  state.view = 'edit';
+  window.scrollTo(0, 0);
+  render();
+}
+
+function editTargets() {
+  return state.edit.refs.filter(r => r.on);
+}
+
+async function saveEdit() {
+  const e = state.edit;
+  const set = { date: e.date, brewery: String(e.brewery).trim(), name: String(e.name).trim() };
+  if (!set.date || !set.brewery || !set.name) return toast('Date, brewery and beer are all needed');
+  const targets = editTargets();
+  if (!targets.length) return toast('Pick whose entry to change');
+  const pending = targets.filter(r => r.pending);
+  const saved = targets.filter(r => !r.pending);
+  if (pending.length) {
+    // not in the sheet yet: change it on this phone before it syncs
+    const ids = new Set(pending.map(r => r.id));
+    state.outbox = state.outbox.map(x => ids.has(x.id) ? { ...x, ...set, menuKey: menuItemFor(state.data.menu, set.brewery, set.name)?.key ?? '' } : x);
+    persist();
+  }
+  if (saved.length) {
+    if (!navigator.onLine) return toast('Fixing a saved entry needs a connection');
+    await runChange('edit', saved.map(r => ({ drinker: r.drinker, row: r.row, expect: { date: r.date, brewery: r.brewery, name: r.name }, set })), 'Fixed');
+  } else {
+    toast('Fixed');
+    state.edit = null; state.view = 'history'; render();
+  }
+}
+
+async function deleteEdit() {
+  const targets = editTargets();
+  if (!targets.length) return toast('Pick whose entry to delete');
+  if (!state.editConfirm) { state.editConfirm = true; render(); return; }
+  const pending = targets.filter(r => r.pending);
+  const saved = targets.filter(r => !r.pending);
+  if (pending.length) {
+    const ids = new Set(pending.map(r => r.id));
+    // a "Both" entry still waiting: drop only the unchecked person's half
+    state.outbox = state.outbox.flatMap(x => {
+      if (!ids.has(x.id)) return [x];
+      if (x.who === 'Both' && targets.length < drinkers().length) {
+        const keep = drinkers().find(d => !targets.some(t => t.drinker === d));
+        return [{ ...x, who: keep }];
+      }
+      return [];
+    });
+    persist();
+  }
+  if (saved.length) {
+    if (!navigator.onLine) return toast('Deleting a saved entry needs a connection');
+    await runChange('delete', saved.map(r => ({ drinker: r.drinker, row: r.row, expect: { date: r.date, brewery: r.brewery, name: r.name } })), 'Deleted. The old row is kept in the _Log tab.');
+  } else {
+    toast('Removed before it synced');
+    state.edit = null; state.editConfirm = false; state.view = 'history'; render();
+  }
+}
+
+async function runChange(mode, changes, doneText) {
+  state.editBusy = true; render();
+  try {
+    await (mode === 'edit' ? api.editEntries(changes) : api.deleteEntries(changes));
+    toast(doneText);
+    state.edit = null; state.editConfirm = false; state.view = 'history';
+  } catch (err) {
+    toast(err.code === 'conflict' ? 'The sheet changed since this loaded. Refreshed, try again.'
+      : err.code === 'network' ? 'Couldn’t reach the sheet. Nothing changed.'
+      : err.code === 'unauthenticated' ? 'Sign in again first. Nothing changed.'
+      : (err.message || 'Nothing changed'));
+    if (err.code === 'conflict') { state.edit = null; state.view = 'history'; }
+  } finally {
+    state.editBusy = false;
+    scheduleSync(0);
+    render();
+  }
+}
+
+function viewEdit() {
+  const e = state.edit;
+  const both = e.refs.length > 1;
+  const on = editTargets();
+  const whoText = on.map(r => r.drinker).join(' and ') || 'nobody';
+  return `<div class="pad stack">
+    <div class="title-row"><h2>Fix an entry</h2><button type="button" class="linkish" data-action="edit-cancel">Cancel</button></div>
+    ${both ? `<section class="stack-sm"><span class="label">Change it for</span>
+      <div class="seg" role="group" aria-label="Change it for">${e.refs.map(r =>
+        `<button type="button" data-action="edit-toggle" data-key="${esc(r.drinker)}" aria-pressed="${r.on}">${esc(r.drinker)}</button>`).join('')}</div></section>` : `<p class="lede">${esc(e.refs[0].drinker)}’s entry${e.refs[0].pending ? ', waiting to sync' : ''}.</p>`}
+    <label class="field"><span>Date</span><input id="e-date" type="date" value="${esc(e.date)}" max="${today()}"></label>
+    <label class="field"><span>Brewery</span><input id="e-brewery" value="${esc(e.brewery)}" autocomplete="off"></label>
+    <label class="field"><span>Beer</span><input id="e-name" value="${esc(e.name)}" autocomplete="off"></label>
+    <button type="button" class="primary" data-action="edit-save" ${state.editBusy ? 'disabled' : ''}>${state.editBusy ? 'Saving…' : `Save for ${esc(whoText)}`}</button>
+    <button type="button" class="danger${state.editConfirm ? ' armed' : ''}" data-action="edit-delete" ${state.editBusy ? 'disabled' : ''}>${state.editConfirm ? `Tap again to delete for ${esc(whoText)}` : 'Delete this entry'}</button>
+    <p class="lede small">Changes go straight to the James and Rachel tabs. The old values are copied to the _Log tab first, so nothing is lost.</p>
+  </div>`;
+}
+
 function viewLog(dv) {
   const who = state.who || 'Both';
   const sel = state.data.menu.find(m => m.key === state.selectedKey);
   const label = state.manual ? 'Log it' : sel ? `Log ${sel.name}` : 'Pick a beer';
   return `${tierStrip(dv)}
   <div class="pad stack">
+    ${specialsBlock(dv)}
+    ${tonightCard(dv)}
     <section class="stack-sm"><span class="label">Who’s drinking</span>${whoToggle('who', who, [...drinkers(), 'Both'])}</section>
     ${state.manual ? `
       <section class="stack-sm">
@@ -300,7 +480,9 @@ function viewLog(dv) {
         <button type="button" class="linkish" data-action="menu">Back to the menu</button>
       </section>` : `
       <section class="stack-sm">
-        <label class="label" for="q">From the December menu</label>
+        <div class="label-row"><label class="label" for="q">From the December menu</label>
+          <button type="button" class="pill" data-action="pickme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l8 10h4M4 17h4l2.5-3M14 7h6M17 4l3 3-3 3M17 14l3 3-3 3"/></svg>${state.pick ? 'Pick again' : 'Pick for me'}</button></div>
+        ${state.pick ? `<p class="note">Picked for ${esc(state.pick.forWho)}: ${esc(state.pick.style || 'something new')}${state.pick.share ? ` is ${state.pick.share}% of what you’ve had` : ''}.</p>` : ''}
         <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
           <input id="q" type="search" placeholder="Beer, brewery or style" value="${esc(state.q)}" autocomplete="off" enterkeyhint="search"></div>
       </section>
@@ -366,8 +548,9 @@ function historyRows(dv) {
   for (const dr of want) {
     for (const h of dv.history[dr]) {
       const k = `${h.date}|${normalize(h.brewery)}|${normalize(h.name)}`;
-      if (!byKey.has(k)) byKey.set(k, { ...h, who: [dr], order: h.row ?? 1e9 });
-      else byKey.get(k).who.push(dr);
+      const ref = { drinker: dr, row: h.row, date: h.date, brewery: h.brewery, name: h.name, pending: !!h.pending, id: h.id };
+      if (!byKey.has(k)) byKey.set(k, { ...h, who: [dr], refs: [ref], order: h.row ?? 1e9 });
+      else { byKey.get(k).who.push(dr); byKey.get(k).refs.push(ref); }
     }
   }
   let rows = [...byKey.values()];
@@ -377,15 +560,16 @@ function historyRows(dv) {
   rows = rows.slice(0, state.histLimit);
   if (!rows.length) return '<p class="empty">No matches.</p>';
   let last = '';
+  state.histRefs = rows.map(r => r.refs);
   let html = `<p class="count">${total} entr${total === 1 ? 'y' : 'ies'}</p><ul class="rows">`;
-  for (const r of rows) {
+  for (const [ri, r] of rows.entries()) {
     if (r.date !== last) { html += `</ul><h3 class="group">${esc(fmtDate(r.date, true))}</h3><ul class="rows">`; last = r.date; }
     const both = r.who.length > 1;
-    html += `<li class="row">
+    html += `<li><button type="button" class="row row-btn" data-action="edit-open" data-val="${ri}" aria-label="Fix or delete ${esc(r.brewery)} ${esc(r.name)}">
       <span class="avatar ${both ? 'both' : r.who[0] === drinkers()[0] ? 'a' : 'b'}" aria-label="${esc(r.who.join(' and '))}">${both ? 'J+R' : initial(r.who[0])}</span>
       <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${esc(r.brewery)}</span></div>
-      ${r.pending ? '<span class="badge warn">Waiting to sync</span>' : ''}
-    </li>`;
+      ${r.pending ? '<span class="badge warn">Waiting to sync</span>' : '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>'}
+    </button></li>`;
   }
   html += '</ul>';
   if (total > rows.length) html += `<button type="button" class="secondary" data-action="more">Show more</button>`;
@@ -450,7 +634,7 @@ function viewReview(dv) {
 
 function viewSignIn() {
   return `<div class="pad stack center">
-    <svg class="clover big" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="7.5" r="5"/><circle cx="7.5" cy="13.5" r="5"/><circle cx="18.5" cy="13.5" r="5"/><path d="M13 14 L15 24"/></svg>
+    <svg class="mark big" viewBox="0 0 40 40" aria-hidden="true"><path class="glass" d="M8 5h24l-3 31H11z"/><path class="foam" d="M8.6 5h22.8l-.9 6.5H9.5z"/><text x="20" y="28" text-anchor="middle">100</text></svg>
     <h2>Sign in to load your beers</h2>
     <p class="lede">Only James and Rachel’s Google accounts can open the log.</p>
     <div id="gsi-btn"></div>
@@ -476,10 +660,11 @@ function render() {
   }
   $('#nav').hidden = false;
   const dv = derived();
-  const view = ['log', 'nottried', 'history', 'review', 'repeats'].includes(state.view) ? state.view : 'log';
-  document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' ? 'history' : view) ? 'page' : 'false'));
+  const view = ['log', 'nottried', 'history', 'review', 'repeats', 'tonight', 'edit'].includes(state.view) ? state.view : 'log';
+  if (view === 'edit' && !state.edit) { state.view = 'history'; return render(); }
+  document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' || view === 'edit' ? 'history' : view === 'tonight' ? 'log' : view) ? 'page' : 'false'));
   const active = document.activeElement?.id;
-  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : viewReview(dv);
+  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewTonight(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
   if (active === 'q' || active === 'hq') { const el = $('#' + active); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
 }
 
@@ -508,6 +693,16 @@ document.addEventListener('click', (ev) => {
     case 'more': state.histLimit += 200; render(); break;
     case 'alias': decideAlias(Number(val), btn.dataset.verdict); break;
     case 'unmerge': unmerge(key, Number(val), Number(btn.dataset.entry)); break;
+    case 'pickme': pickBeer(); break;
+    case 'special':
+      state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
+      state.manual = false; render(); $('#results')?.scrollIntoView({ block: 'nearest' }); break;
+    case 'edit-open': openEdit(Number(val)); break;
+    case 'edit-toggle': {
+      const r = state.edit.refs.find(x => x.drinker === key); if (r) r.on = !r.on; state.editConfirm = false; render(); break; }
+    case 'edit-save': saveEdit(); break;
+    case 'edit-delete': deleteEdit(); break;
+    case 'edit-cancel': state.edit = null; state.editConfirm = false; state.view = 'history'; render(); break;
     case 'dismiss-failed': state.failed.splice(Number(val), 1); persist(); render(); break;
     case 'sync': scheduleSync(0); break;
     case 'signout': signOut(); render(); break;
@@ -518,7 +713,10 @@ document.addEventListener('input', (ev) => {
   const t = ev.target;
   if (t.id === 'q') { state.q = t.value; state.selectedKey = null; const dv = derived(); $('#results').innerHTML = searchResults(dv); const b = $('.cta .primary'); if (b) { b.disabled = true; b.textContent = `Pick a beer${(state.who || 'Both') === 'Both' ? ' for both' : ` for ${state.who}`}`; } }
   if (t.id === 'hq') { state.histQ = t.value; $('#hist-list').innerHTML = historyRows(derived()); }
-  if (t.id === 'date') { state.date = t.value || today(); }
+  if (t.id === 'date') { state.date = t.value || barNight(); }
+  if (state.edit && t.id === 'e-date') state.edit.date = t.value;
+  if (state.edit && t.id === 'e-brewery') state.edit.brewery = t.value;
+  if (state.edit && t.id === 'e-name') state.edit.name = t.value;
 });
 
 window.addEventListener('online', () => scheduleSync(0));

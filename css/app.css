@@ -20,6 +20,12 @@ svg { stroke: currentColor; fill: none; stroke-width: 2; }
 .top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: calc(12px + env(safe-area-inset-top)) 16px 12px; background: var(--bg); border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); }
+/* app mark: brass pint glass with "100", same as the home-screen icon */
+.mark { width: 30px; height: 30px; flex: none; }
+.mark .glass { fill: #1C3626; stroke: var(--brass); stroke-width: 2.4; stroke-linejoin: round; }
+.mark .foam { fill: var(--ink); stroke: none; }
+.mark text { fill: var(--brass); stroke: none; font: 700 10.5px var(--serif); }
+.mark.big { width: 72px; height: 72px; }
 .clover { width: 26px; height: 26px; }
 .clover circle { fill: var(--clover); stroke: none; }
 .clover path { stroke: var(--brass); stroke-linecap: round; }
@@ -128,6 +134,19 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .linkcard .lc-sub { font-size: 13px; color: var(--muted); }
 .linkcard .lc-go { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 10px; border-radius: 99px; background: var(--brass); color: var(--bg); font-size: 13px; font-weight: 700; }
 .linkcard .lc-go svg { width: 16px; height: 16px; stroke-width: 2.5; }
+.label-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 14px; border-radius: 99px; border: 1px solid var(--brass); background: transparent; color: var(--brass); font-weight: 600; font-size: 13px; cursor: pointer; }
+.pill svg { width: 16px; height: 16px; }
+.special { text-align: left; display: flex; flex-direction: column; gap: 5px; padding: 12px 14px; border-radius: 14px; border: 1px solid #6B5527; background: #2A2414; cursor: pointer; }
+.sp-kind { font-size: 11.5px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--brass-hi); }
+.row-btn { width: 100%; border: 0; border-bottom: 1px solid var(--line); background: none; text-align: left; cursor: pointer; }
+.rows li:last-child .row-btn { border-bottom: 0; }
+.row-btn:hover, .row-btn:focus-visible { background: rgba(255,255,255,.03); }
+.chev { flex: none; width: 18px; height: 18px; color: var(--muted); }
+.std { flex: none; min-width: 40px; text-align: right; font-weight: 600; color: var(--brass); }
+.lede.small { font-size: 13px; }
+.danger { min-height: 52px; border-radius: 14px; font-weight: 700; font-size: 16px; cursor: pointer; border: 1px solid #7A3B30; background: transparent; color: var(--bad); }
+.danger.armed { background: #B3412F; border-color: #B3412F; color: #FFF6F2; }
 .card { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); }
 .pair { display: flex; flex-direction: column; gap: 2px; }
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
