@@ -401,7 +401,11 @@ function viewHistory(dv) {
   return `<div class="pad stack">
     <div class="title-row"><h2>History</h2><span class="kicker">Since May 2021</span></div>
     ${failed}
-    <button type="button" class="notice" data-action="go" data-val="repeats">Repeats: ${drinkers().map(dr => `${esc(dr)} ${dv.repeats[dr].length}`).join(' · ')}. These count once toward the club. Check them →</button>
+    <button type="button" class="linkcard" data-action="go" data-val="repeats">
+      <span class="lc-text"><span class="lc-title">Repeats: ${drinkers().map(dr => `${esc(dr)} ${dv.repeats[dr].length}`).join(' · ')}</span>
+        <span class="lc-sub">Beers that count once toward the club. Check or split them.</span></span>
+      <span class="lc-go">View<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></span>
+    </button>
     <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       <label class="sr" for="hq">Search history</label><input id="hq" type="search" placeholder="Search beer or brewery" value="${esc(state.histQ)}" autocomplete="off"></div>
     ${whoToggle('histWho', state.histWho, ['Both', ...drinkers()])}

@@ -1,6 +1,7 @@
 :root {
   --bg: #13261B; --surface: #1C3626; --deep: #0F2016; --line: #2E4A38;
   --ink: #F3EDDF; --muted: #B9C4B6; --brass: #C9A15E; --brass-hi: #E2C38A;
+  --j: #376D48; --r: #E8DCC0; --jr: #8FA484;
   --good: #6FCF8E; --warn: #E2C38A; --bad: #F08C7A; --clover: #3F7A52;
   --serif: 'Libre Caslon Text', Georgia, serif;
   --sans: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -111,13 +112,22 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .round { flex: none; width: 44px; height: 44px; border-radius: 22px; border: 1px solid var(--brass); background: transparent; color: var(--brass); display: grid; place-items: center; cursor: pointer; }
 .round svg { width: 20px; height: 20px; }
 .avatar { flex: none; width: 32px; height: 32px; border-radius: 16px; display: grid; place-items: center; font-weight: 700; font-size: 12px; }
-.avatar.a { background: var(--clover); color: var(--ink); }
-.avatar.b { background: #E8DCC0; color: var(--bg); }
-.avatar.both { background: var(--brass); color: var(--bg); font-size: 10.5px; }
+.avatar.a { background: var(--j); color: var(--ink); }
+.avatar.b { background: var(--r); color: var(--bg); }
+.avatar.both { background: var(--jr); color: var(--bg); font-size: 10.5px; } /* 50/50 blend of --j and --r */
 
 .notice { text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid #6B5527; background: #2A2414; color: var(--ink); font-size: 14px; cursor: pointer; }
 .notice.bad { border-color: #7A3B30; background: #2C1814; cursor: default; }
 .failed-row { margin-top: 6px; font-size: 13px; color: var(--muted); }
+.linkcard { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 64px; padding: 12px 14px; text-align: left;
+  border: 1px solid var(--brass); border-radius: 14px; background: var(--surface); cursor: pointer; }
+.linkcard:hover, .linkcard:focus-visible { background: #24432F; }
+.linkcard:active { transform: scale(0.99); }
+.linkcard .lc-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.linkcard .lc-title { font-weight: 600; font-size: 15px; }
+.linkcard .lc-sub { font-size: 13px; color: var(--muted); }
+.linkcard .lc-go { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 10px; border-radius: 99px; background: var(--brass); color: var(--bg); font-size: 13px; font-weight: 700; }
+.linkcard .lc-go svg { width: 16px; height: 16px; stroke-width: 2.5; }
 .card { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); }
 .pair { display: flex; flex-direction: column; gap: 2px; }
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
