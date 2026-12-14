@@ -110,6 +110,30 @@ export function distinctBeerCount(history, aliases = []) {
   return seen.size;
 }
 
+/**
+ * Entries that count as one beer for the Centennial Club, so you can check them.
+ * Returns [{ entries: [{...historyRow, alias}] }] for every group with 2+ entries.
+ * alias is set when a "same beer" answer from the review merged that row;
+ * entries without one were merged because the names match after cleanup.
+ */
+export function findRepeats(history, aliases = []) {
+  const sameAs = new Map(aliases.filter(a => a.verdict === 'same')
+    .map(a => [`${normalize(a.historyBrewery)}|${normalize(a.historyName)}`, a]));
+  const groups = new Map();
+  for (const h of history) {
+    if (IGNORE_BREWERIES.has(normalize(h.brewery))) continue;
+    const k = `${normalize(h.brewery)}|${normalize(h.name)}`;
+    const alias = sameAs.get(k) ?? null;
+    const gk = alias ? alias.menuKey : k;
+    if (!groups.has(gk)) groups.set(gk, []);
+    groups.get(gk).push({ ...h, alias });
+  }
+  // a menu key can also equal a plain history key ("shiner|cheer"), which is the same beer
+  return [...groups.values()].filter(g => g.length > 1)
+    .map(entries => ({ entries: entries.sort((a, b) => a.date.localeCompare(b.date)) }))
+    .sort((a, b) => b.entries.at(-1).date.localeCompare(a.entries.at(-1).date));
+}
+
 /** { count, reached: tier|null, next: tier|null, toGo } */
 export function tierProgress(count) {
   const reached = [...TIERS].reverse().find(t => count >= t.count) ?? null;

@@ -1,7 +1,7 @@
 import { CONFIG } from './config.js';
 import { SheetsAdapter, newEntryId } from './data/data-layer.js';
 import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, promptSilently, signOut } from './auth.js';
-import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress } from './lib/challenge.js';
+import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats } from './lib/challenge.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
 const store = {
@@ -60,7 +60,7 @@ const memo = { key: null, val: null };
 function derived() {
   const d = state.data;
   if (!d) return null;
-  const key = `${state.lastSync}|${state.outbox.length}|${d.aliases.length}|${state.outbox.map(e => e.id).join(',')}`;
+  const key = `${state.lastSync}|${state.outbox.length}|${d.aliases.map(a => a.menuKey + a.verdict).join(",").length}:${d.aliases.length}:${d.aliases.filter(a => a.verdict === "same").length}|${state.outbox.map(e => e.id).join(',')}`;
   if (memo.key === key) return memo.val;
 
   const history = {};
@@ -84,8 +84,10 @@ function derived() {
       else reviewMap.get(k).drinkers.push(dr);
     }
   }
+  const repeats = {};
+  for (const dr of d.drinkers) repeats[dr] = findRepeats(history[dr], d.aliases);
   memo.key = key;
-  memo.val = { history, tried, counts, review: [...reviewMap.values()].sort((a, b) => b.score - a.score) };
+  memo.val = { history, tried, counts, repeats, review: [...reviewMap.values()].sort((a, b) => b.score - a.score) };
   return memo.val;
 }
 
@@ -183,19 +185,35 @@ function undoLast() {
   render();
 }
 
-async function decideAlias(idx, verdict) {
-  const r = derived().review[idx];
-  if (!r) return;
-  const alias = { historyBrewery: r.hist.brewery, historyName: r.hist.name, menuKey: r.item.key, verdict };
+/** Saves a same/different answer and replaces any earlier answer for the same pair. */
+async function saveAliasDecision(alias) {
   try {
     await api.saveAlias(alias);
-    state.data.aliases.push(alias);
+    const same = (a) => normalize(a.historyBrewery) === normalize(alias.historyBrewery)
+      && normalize(a.historyName) === normalize(alias.historyName) && a.menuKey === alias.menuKey;
+    state.data.aliases = state.data.aliases.filter(a => !same(a)).concat(alias);
     store.set('data', state.data);
     memo.key = null;
     render();
+    return true;
   } catch (err) {
     toast(err.code === 'network' ? 'Needs a connection, try again' : (err.message || 'Couldn’t save'));
+    return false;
   }
+}
+
+function decideAlias(idx, verdict) {
+  const r = derived().review[idx];
+  if (!r) return;
+  saveAliasDecision({ historyBrewery: r.hist.brewery, historyName: r.hist.name, menuKey: r.item.key, verdict });
+}
+
+/** "Not the same beer" on the Repeats screen: flips a wrong "same" answer to "different". */
+async function unmerge(dr, gi, ei) {
+  const e = derived().repeats[dr]?.[gi]?.entries[ei];
+  if (!e?.alias) return;
+  const ok = await saveAliasDecision({ ...e.alias, verdict: 'different' });
+  if (ok) toast(`${e.brewery} ${e.name} now counts as its own beer`);
 }
 
 /* ---------- toast ---------- */
@@ -383,10 +401,31 @@ function viewHistory(dv) {
   return `<div class="pad stack">
     <div class="title-row"><h2>History</h2><span class="kicker">Since May 2021</span></div>
     ${failed}
+    <button type="button" class="notice" data-action="go" data-val="repeats">Repeats: ${drinkers().map(dr => `${esc(dr)} ${dv.repeats[dr].length}`).join(' · ')}. These count once toward the club. Check them →</button>
     <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       <label class="sr" for="hq">Search history</label><input id="hq" type="search" placeholder="Search beer or brewery" value="${esc(state.histQ)}" autocomplete="off"></div>
     ${whoToggle('histWho', state.histWho, ['Both', ...drinkers()])}
     <div id="hist-list">${historyRows(dv)}</div>
+  </div>`;
+}
+
+function viewRepeats(dv) {
+  return `<div class="pad stack">
+    <div class="title-row"><h2>Repeats</h2><button type="button" class="linkish" data-action="go" data-val="history">Done</button></div>
+    <p class="lede">Each group counts as one beer toward the Centennial Club. Rows joined by a “same beer” answer can be split again; rows with matching names are true repeats. Nothing in James or Rachel’s tab changes.</p>
+    ${drinkers().map(dr => {
+      const groups = dv.repeats[dr];
+      return `<h3 class="group">${esc(dr)} · ${groups.length} repeat${groups.length === 1 ? '' : 's'}</h3>
+      ${groups.length ? groups.map((g, gi) => `
+        <div class="card">
+          ${g.entries.map((e, ei) => `
+            <div class="pair">
+              <span class="beer">${esc(e.brewery)} ${esc(e.name)}</span>
+              <span class="meta">${esc(fmtDate(e.date))}${e.pending ? ' · waiting to sync' : ''} · ${e.alias ? 'joined by a “same beer” answer' : 'same name'}</span>
+              ${e.alias ? `<button type="button" class="linkish" data-action="unmerge" data-key="${esc(dr)}" data-val="${gi}" data-entry="${ei}">Not the same beer</button>` : ''}
+            </div>`).join('')}
+        </div>`).join('') : '<p class="empty">None.</p>'}`;
+    }).join('')}
   </div>`;
 }
 
@@ -433,10 +472,10 @@ function render() {
   }
   $('#nav').hidden = false;
   const dv = derived();
-  const view = state.view === 'review' ? 'review' : ['log', 'nottried', 'history'].includes(state.view) ? state.view : 'log';
-  document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view) ? 'page' : 'false'));
+  const view = ['log', 'nottried', 'history', 'review', 'repeats'].includes(state.view) ? state.view : 'log';
+  document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' ? 'history' : view) ? 'page' : 'false'));
   const active = document.activeElement?.id;
-  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : viewReview(dv);
+  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : viewReview(dv);
   if (active === 'q' || active === 'hq') { const el = $('#' + active); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
 }
 
@@ -464,6 +503,7 @@ document.addEventListener('click', (ev) => {
     case 'menu': state.manual = false; render(); break;
     case 'more': state.histLimit += 200; render(); break;
     case 'alias': decideAlias(Number(val), btn.dataset.verdict); break;
+    case 'unmerge': unmerge(key, Number(val), Number(btn.dataset.entry)); break;
     case 'dismiss-failed': state.failed.splice(Number(val), 1); persist(); render(); break;
     case 'sync': scheduleSync(0); break;
     case 'signout': signOut(); render(); break;
