@@ -21,7 +21,10 @@ const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Nam
 const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
 const EXCLUDED_MENU_SECTIONS = ['beer mixes'];
 const MAX_ENTRIES_PER_CALL = 50;
-const API_VERSION = 2;
+const API_VERSION = 3;
+/** Ratings live in column D of each drinker's tab. Blank means neutral. */
+const RATING_WORDS = { love: 'Love', like: 'Like', dislike: 'Dislike', hate: 'Hate' };
+const RATING_HEADER = 'Rating';
 
 /* ------------------------------------------------------------------ */
 /* HTTP entry points                                                   */
@@ -35,7 +38,7 @@ function doGet() {
 /**
  * All data calls. The client sends a text/plain POST body (a "simple" request,
  * so the browser skips the CORS preflight that Apps Script can't answer):
- *   { "action": "bootstrap" | "log" | "alias" | "edit" | "delete", "idToken": "<Google ID token>", ... }
+ *   { "action": "bootstrap" | "log" | "alias" | "edit" | "delete" (ratings: v3), "idToken": "<Google ID token>", ... }
  */
 function doPost(e) {
   try {
@@ -130,8 +133,9 @@ function logEntries_(entries, user) {
       const targets = en.who === 'Both' ? DRINKERS : [en.who];
       const rows = targets.map(function (d) {
         const sh = ss.getSheetByName(d);
+        ensureRatingColumn_(sh);
         const r = sh.getLastRow() + 1;
-        sh.getRange(r, 1, 1, 3).setValues([[day, safeText_(en.brewery), safeText_(en.name)]]);
+        sh.getRange(r, 1, 1, 4).setValues([[day, safeText_(en.brewery), safeText_(en.name), ratingWord_(en.ratings[d])]]);
         sh.getRange(r, 1).setNumberFormat('M/d/yyyy');
         return { drinker: d, row: r };
       });
@@ -204,6 +208,7 @@ function changeRows_(changes, user, mode) {
     if (mode === 'edit') {
       const v = validateEntry_({ id: 'edit-check', who: c.drinker, date: c.set && c.set.date, brewery: c.set && c.set.brewery, name: c.set && c.set.name });
       set = { date: v.date, brewery: v.brewery, name: v.name };
+      if (c.set && c.set.rating !== undefined) set.rating = validateRating_(c.set.rating);
     }
     return { drinker: c.drinker, row: row, expect: expect, set: set };
   });
@@ -218,8 +223,8 @@ function changeRows_(changes, user, mode) {
     clean.forEach(function (c) {
       const sh = ss.getSheetByName(c.drinker);
       if (c.row > sh.getLastRow()) throw apiError_('conflict', 'That row is gone. Refresh and try again');
-      const v = sh.getRange(c.row, 1, 1, 3).getValues()[0];
-      const cur = { date: isoDate_(v[0], tz), brewery: stripQuote_(v[1]), name: stripQuote_(v[2]) };
+      const v = sh.getRange(c.row, 1, 1, 4).getValues()[0];
+      const cur = { date: isoDate_(v[0], tz), brewery: stripQuote_(v[1]), name: stripQuote_(v[2]), rating: String(v[3] == null ? '' : v[3]) };
       if (cur.date !== c.expect.date || cur.brewery !== c.expect.brewery || cur.name !== c.expect.name) {
         throw apiError_('conflict', c.drinker + "'s row " + c.row + ' changed in the sheet. Refresh and try again');
       }
@@ -233,6 +238,7 @@ function changeRows_(changes, user, mode) {
         const day = Utilities.parseDate(c.set.date, tz, 'yyyy-MM-dd');
         c.sheet.getRange(c.row, 1, 1, 3).setValues([[day, safeText_(c.set.brewery), safeText_(c.set.name)]]);
         c.sheet.getRange(c.row, 1).setNumberFormat('M/d/yyyy');
+        if (c.set.rating !== undefined) { ensureRatingColumn_(c.sheet); c.sheet.getRange(c.row, 4).setValue(ratingWord_(c.set.rating)); }
       } else {
         c.sheet.deleteRow(c.row);
       }
@@ -268,9 +274,9 @@ function readHistory_(ss, tab) {
   const last = sh.getLastRow();
   if (last < 2) return [];
   const tz = ss.getSpreadsheetTimeZone();
-  return sh.getRange(2, 1, last - 1, 3).getValues()
+  return sh.getRange(2, 1, last - 1, 4).getValues()
     .map(function (r, i) {
-      return { row: i + 2, date: isoDate_(r[0], tz), brewery: stripQuote_(r[1]), name: stripQuote_(r[2]) };
+      return { row: i + 2, date: isoDate_(r[0], tz), brewery: stripQuote_(r[1]), name: stripQuote_(r[2]), rating: ratingCode_(r[3]) };
     })
     .filter(function (h) { return h.brewery || h.name; });
 }
@@ -393,8 +399,42 @@ function validateEntry_(en) {
     id: id, who: who, date: en.date, dateObj: dateObj,
     brewery: requireText_(en.brewery, 'brewery', 120),
     name: requireText_(en.name, 'name', 160),
-    menuKey: en.menuKey ? String(en.menuKey).slice(0, 300) : ''
+    menuKey: en.menuKey ? String(en.menuKey).slice(0, 300) : '',
+    ratings: validateRatings_(en.ratings)
   };
+}
+
+/** { James: 'love', Rachel: '' } -> same, checked. Missing drinkers mean no rating. */
+function validateRatings_(ratings) {
+  const out = {};
+  if (ratings == null) return out;
+  if (typeof ratings !== 'object') throw apiError_('bad_request', 'ratings must be an object');
+  Object.keys(ratings).forEach(function (d) {
+    if (DRINKERS.indexOf(d) < 0) throw apiError_('bad_request', 'Unknown drinker in ratings');
+    out[d] = validateRating_(ratings[d]);
+  });
+  return out;
+}
+
+function validateRating_(v) {
+  const code = String(v == null ? '' : v).toLowerCase();
+  if (code !== '' && !RATING_WORDS[code]) throw apiError_('bad_request', 'Rating must be love, like, dislike, hate or blank');
+  return code;
+}
+
+/** Sheet text -> code. Anything unrecognized reads as neutral and is left untouched in the sheet. */
+function ratingCode_(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  return RATING_WORDS[s] ? s : '';
+}
+function ratingWord_(code) { return code ? RATING_WORDS[code] : ''; }
+
+/** Puts "Rating" in D1 if it's empty; refuses to touch a column D that holds something else. */
+function ensureRatingColumn_(sh) {
+  const h = String(sh.getRange(1, 4).getValue()).trim();
+  if (h === RATING_HEADER) return;
+  if (h === '') { sh.getRange(1, 4).setValue(RATING_HEADER).setFontWeight('bold'); return; }
+  throw apiError_('config', sh.getName() + ' column D is "' + h + '", expected "Rating" or empty');
 }
 
 function requireText_(v, field, max) {
