@@ -153,15 +153,30 @@ export function tasteProfile(history, drinkers, menuFor = () => undefined) {
  * flavor family and that brewery. Styles you love come up far more often; styles
  * you've marked down still appear now and then, so there's room to be surprised.
  * Picking for both: a style one of you dislikes is held back even if the other loves it.
- * opts: { exclude: Set of keys already suggested, rand, history, menuFor }.
- * Returns { item, style, reason } or null.
+ *
+ * Specials (from parseSpecials): a Pint Night or Beer Geek Special that starts in
+ * the next week is held back, so it's still new on its night. One running today
+ * gets its own lane and comes up most of the time.
+ * opts: { exclude: Set of keys already suggested, rand, history, menuFor, specials, today }.
+ * Returns { item, style, reason, special? } or null.
  */
+export const HOLD_DAYS = 7;
+export const SPECIAL_SHARE = 0.6;
+
 export function pickForMe(menu, tried, targets, opts = {}) {
-  const { exclude = new Set(), rand = Math.random, history = {}, menuFor } = opts;
+  const { exclude = new Set(), rand = Math.random, history = {}, menuFor, specials = [], today = '' } = opts;
   const prof = tasteProfile(history, targets, menuFor);
+  const soonLimit = today ? addDays(today, HOLD_DAYS) : '';
+  const runningNow = new Map(), held = new Map();
+  for (const sp of today ? specials : []) {
+    if (sp.start <= today && today <= sp.end) runningNow.set(sp.item.key, sp);
+    else if (sp.start > today && sp.start <= soonLimit && !held.has(sp.item.key)) held.set(sp.item.key, sp);
+  }
+  for (const k of runningNow.keys()) held.delete(k); // on special now: go ahead
   const pool = menu.filter(m => !exclude.has(m.key)
     && m.section !== 'Non-Alcoholics'
     && flavorFamily(m) !== 'Seltzer' // it's a beer picker
+    && !held.has(m.key)
     && targets.every(dr => !tried[dr].has(m.key)));
   if (!pool.length) return null;
 
@@ -177,6 +192,13 @@ export function pickForMe(menu, tried, targets, opts = {}) {
     return { fam, b, famScore, brewScore };
   };
   const scored = pool.map(m => ({ m, ...scoreFor(m) }));
+  // A special running today gets first shot; taste still picks between several.
+  const onSpecial = scored.filter(s => runningNow.has(s.m.key));
+  if (onSpecial.length && rand() < SPECIAL_SHARE) {
+    const pick = onSpecial[weighted(onSpecial, s => Math.exp(2 * clamp(s.famScore + 0.5 * s.brewScore)), rand)];
+    const sp = runningNow.get(pick.m.key);
+    return { item: pick.m, style: pick.fam, special: sp, reason: specialReason(sp, today) };
+  }
   // Step 1: choose a flavor family by how it's been rated. The square root keeps a
   // big family (the menu has a lot of IPAs) from crowding out a small favorite.
   const fams = new Map();
@@ -189,6 +211,21 @@ export function pickForMe(menu, tried, targets, opts = {}) {
 }
 
 const clamp = (x) => Math.max(-1.5, Math.min(1.5, x));
+const addDays = (day, n) => iso(new Date(new Date(day + 'T12:00:00').getTime() + n * 86400000));
+const shortDate = (day) => new Date(day + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+function specialReason(sp, today) {
+  if (sp.kind === 'Pint Night') return 'it’s Pint Night for this one tonight';
+  return `it’s the Beer Geek Special${sp.price ? ` (${sp.price})` : ''} through ${shortDate(sp.end)}${sp.end === today ? ', last day' : ''}`;
+}
+
+/** Untried specials starting within HOLD_DAYS, which Pick for me is saving for their day. */
+export function heldSpecials(specials, tried, targets, today) {
+  const soonLimit = addDays(today, HOLD_DAYS);
+  const running = new Set(specials.filter(s => s.start <= today && today <= s.end).map(s => s.item.key));
+  return specials.filter(s => s.start > today && s.start <= soonLimit && !running.has(s.item.key)
+    && targets.some(dr => !tried[dr].has(s.item.key)));
+}
 function weighted(list, w, rand) {
   const ws = list.map(w);
   let r = rand() * ws.reduce((a, b) => a + b, 0);

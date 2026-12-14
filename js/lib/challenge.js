@@ -57,7 +57,53 @@ export function matchScore(hist, item) {
     // Some history rows put the whole beer in Name ("Pilsner" under "Urquell")
     return similarity(`${hb} ${hn}`, `${ib} ${inn}`) >= 0.85 ? 0.8 : 0;
   }
-  return 0.3 * brew + 0.7 * similarity(hn, inn);
+  return 0.3 * brew + 0.7 * nameScore(hn, inn);
+}
+
+// Words that only describe the pour, dropped before comparing names.
+const FILLER = new Set(['ale', 'beer', 'the', 'nitro', 'on', 'draft', 'draught']);
+// Style words a menu often adds to the same beer ("Tank 7" vs "Tank 7 Farmhouse Ale").
+const STYLE_WORDS = new Set(['ipa', 'dipa', 'lager', 'pils', 'pilsner', 'stout', 'porter', 'wheat', 'sour', 'saison',
+  'wit', 'witbier', 'tripel', 'quad', 'dubbel', 'farmhouse', 'scotch', 'pale', 'hazy', 'imperial', 'double', 'cerveza',
+  'kolsch', 'gose', 'cider', 'radler', 'hefeweizen', 'amber', 'blonde', 'brown', 'red', 'golden', 'light', 'organic']);
+const tokens = (s) => s.split(' ').filter(t => t && !FILLER.has(t));
+const numbersIn = (ts) => ts.filter(t => /^\d+$/.test(t));
+
+/**
+ * How sure two beer names are the same beer, 0..1.
+ *  - Different numbers ("Love Child #10" vs "#6") are different beers.
+ *  - A vintage on the menu ("Bourbon Barrel Quad 2015") is only a maybe without one in history.
+ *  - Extra style words ("Celebration" vs "Celebration IPA") are the same beer.
+ *  - One small typo ("Tremons", "Limew") is the same beer.
+ *  - Swapping one real word ("Sunny Little Thing" vs "Hazy Little Thing") is a different beer.
+ */
+export function nameScore(a, b) {
+  if (!a || !b) return 0;
+  const ta = tokens(a), tb = tokens(b);
+  const na = numbersIn(ta), nb = numbersIn(tb);
+  if (na.length && nb.length && na.join() !== nb.join()) return 0.3;
+  const vintage = (ns) => ns.some(n => /^(19|20)\d\d$/.test(n));
+  const cap = vintage(nb) !== vintage(na) ? 0.8 : 1;
+  const sa = new Set(ta), sb = new Set(tb);
+  const [small, big] = sa.size <= sb.size ? [sa, sb] : [sb, sa];
+  if (!small.size) return 0;
+  if ([...small].every(t => big.has(t))) {
+    if (small.size === big.size) return Math.min(cap, 1);
+    const extra = [...big].filter(t => !small.has(t));
+    const harmless = extra.every(t => STYLE_WORDS.has(t) || (t.length <= 2 && !/\d/.test(t)));
+    return Math.min(cap, harmless ? 0.95 : 0.85);
+  }
+  // same words except one: a typo, or a genuinely different beer
+  const onlyA = ta.filter(t => !sb.has(t)), onlyB = tb.filter(t => !sa.has(t));
+  if (onlyA.length === 1 && onlyB.length === 1) {
+    const [x, y] = [onlyA[0], onlyB[0]];
+    const d = distance(x, y);
+    const typo = Math.min(x.length, y.length) >= 4 && (d === 1 || (d === 2 && Math.min(x.length, y.length) >= 8));
+    const sharedReal = ta.filter(t => sb.has(t) && !STYLE_WORDS.has(t)).length;
+    if (typo) return Math.min(cap, 0.95);
+    if (sharedReal) return 0.5;
+  }
+  return Math.min(cap, similarity(ta.join(' '), tb.join(' ')));
 }
 
 const SURE = 0.92;   // counts as tried without asking

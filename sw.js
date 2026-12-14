@@ -1,6 +1,6 @@
 // App shell cache so the log opens at the bar with no signal.
 // Data calls (script.google.com) and Google sign-in always go to the network.
-const VERSION = 'mbl-v8';
+const VERSION = 'mbl-v9';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/auth.js', './js/config.js', './js/data/data-layer.js', './js/lib/challenge.js', './js/lib/extras.js', './js/lib/ratings.js',
