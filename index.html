@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>McNellie's Beer Log</title>
+<meta name="description" content="James and Rachel's McNellie's beer challenge log">
+<meta name="theme-color" content="#13261B">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:wght@400;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#" data-action="go" data-val="log">
+    <svg class="clover" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="7.5" r="5"/><circle cx="7.5" cy="13.5" r="5"/><circle cx="18.5" cy="13.5" r="5"/><path d="M13 14 L15 24"/></svg>
+    <span class="brand-text"><span class="brand-name">McNellie's</span><span class="brand-sub">Beer Challenge · alpha</span></span>
+  </a>
+  <nav id="nav" class="nav" aria-label="Main" hidden>
+    <a href="#" data-action="go" data-val="log"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Log</a>
+    <a href="#" data-action="go" data-val="nottried"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10l-1 18H8z"/><path d="M7.5 8h9"/></svg>Not tried</a>
+    <a href="#" data-action="go" data-val="history"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>History</a>
+  </nav>
+  <button type="button" id="status" class="status" data-action="sync" title="Sync now"><span class="dot"></span><span id="status-text">Loading</span></button>
+</header>
+<div id="signin-banner" class="banner" hidden>
+  <span>Your sign-in expired. Sign in to sync.</span>
+  <div id="banner-btn"></div>
+</div>
+<main id="main"></main>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

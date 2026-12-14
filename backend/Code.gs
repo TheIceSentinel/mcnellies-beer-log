@@ -1,0 +1,376 @@
+/**
+ * McNellie's Beer Log: Apps Script backend.
+ *
+ * A thin data layer over the "McNellies Challenge" spreadsheet. The front end talks
+ * to it through one HTTPS endpoint, so it can be replaced by a SQLite-backed API that
+ * implements the same three actions (bootstrap, log, alias) without touching the UI.
+ *
+ * Bind this script to the McNellies Challenge spreadsheet (Extensions > Apps Script).
+ *
+ * Script properties (Project Settings > Script properties):
+ *   CLIENT_ID          OAuth web client ID from Google Cloud, e.g. 1234-abc.apps.googleusercontent.com
+ *   ALLOWED_USERS      email=Drinker pairs, comma separated: you@gmail.com=James,her@gmail.com=Rachel
+ *   MENU_SPREADSHEET_ID  ID of the current month's menu spreadsheet
+ *   MENU_TAB           Optional. Tab name in the menu spreadsheet. Default "Beer Menu"
+ */
+
+const DRINKERS = ['James', 'Rachel'];
+const LOG_TAB = '_Log';
+const ALIAS_TAB = 'Aliases';
+const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Name', 'Menu Key', 'Logged By'];
+const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
+const EXCLUDED_MENU_SECTIONS = ['beer mixes'];
+const MAX_ENTRIES_PER_CALL = 50;
+const API_VERSION = 1;
+
+/* ------------------------------------------------------------------ */
+/* HTTP entry points                                                   */
+/* ------------------------------------------------------------------ */
+
+/** Health check. Returns no data, so it is safe to open in a browser. */
+function doGet() {
+  return json_({ ok: true, service: 'mcnellies-beer-log', version: API_VERSION });
+}
+
+/**
+ * All data calls. The client sends a text/plain POST body (a "simple" request,
+ * so the browser skips the CORS preflight that Apps Script can't answer):
+ *   { "action": "bootstrap" | "log" | "alias", "idToken": "<Google ID token>", ... }
+ */
+function doPost(e) {
+  try {
+    const req = parseBody_(e);
+    const user = verifyIdToken_(req.idToken);
+    switch (req.action) {
+      case 'bootstrap':
+        return json_(Object.assign({ ok: true, version: API_VERSION, user: user }, bootstrap_()));
+      case 'log':
+        return json_(Object.assign({ ok: true }, logEntries_(req.entries, user)));
+      case 'alias':
+        return json_(Object.assign({ ok: true }, saveAlias_(req.alias, user)));
+      default:
+        throw apiError_('bad_request', 'Unknown action: ' + req.action);
+    }
+  } catch (err) {
+    if (!err.code) console.error(err && err.stack ? err.stack : err);
+    return json_({ ok: false, error: err.code || 'server_error', message: String(err.message || err) });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* One-time setup: run from the editor                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Creates the Aliases and _Log tabs, checks the script properties and the menu
+ * spreadsheet, and triggers the authorization prompt. Safe to run more than once.
+ */
+function setup() {
+  const ss = SpreadsheetApp.getActive();
+  DRINKERS.forEach(function (d) {
+    if (!ss.getSheetByName(d)) throw new Error('Missing tab "' + d + '" in ' + ss.getName());
+  });
+  ensureTab_(ss, ALIAS_TAB, ALIAS_HEADERS, false);
+  ensureTab_(ss, LOG_TAB, LOG_HEADERS, false);
+
+  const clientId = prop_('CLIENT_ID', true);
+  const users = allowedUsers_();
+  const menu = readMenu_();
+  UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo', { muteHttpExceptions: true }); // asks for the external-request scope now
+
+  console.log('Spreadsheet: ' + ss.getName() + ' (time zone ' + ss.getSpreadsheetTimeZone() + ')');
+  console.log('CLIENT_ID: ' + clientId);
+  console.log('Allowed users: ' + Object.keys(users).map(function (k) { return k + ' as ' + users[k]; }).join(', '));
+  console.log('Menu beers loaded: ' + menu.length);
+  DRINKERS.forEach(function (d) { console.log(d + ' history rows: ' + readHistory_(ss, d).length); });
+  console.log('Setup OK');
+}
+
+/* ------------------------------------------------------------------ */
+/* Actions                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Everything the app needs on launch, in one round trip. */
+function bootstrap_() {
+  const ss = SpreadsheetApp.getActive();
+  const history = {};
+  DRINKERS.forEach(function (d) { history[d] = readHistory_(ss, d); });
+  return {
+    drinkers: DRINKERS,
+    history: history,
+    menu: readMenu_(),
+    aliases: readAliases_(ss),
+    serverTime: new Date().toISOString()
+  };
+}
+
+/**
+ * Appends entries to the James and/or Rachel tabs. Each entry carries a client-made
+ * ID; an ID already in _Log is skipped, so the offline queue can retry safely.
+ */
+function logEntries_(entries, user) {
+  if (!Array.isArray(entries) || entries.length === 0) throw apiError_('bad_request', 'No entries');
+  if (entries.length > MAX_ENTRIES_PER_CALL) throw apiError_('bad_request', 'Too many entries in one call');
+  const clean = entries.map(validateEntry_); // validate all before writing any
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw apiError_('busy', 'Another save is in progress, try again');
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const log = ensureTab_(ss, LOG_TAB, LOG_HEADERS, false);
+    const seen = new Set(columnValues_(log, 1));
+    const tz = ss.getSpreadsheetTimeZone(); // may differ from the script's time zone
+    const results = [];
+    clean.forEach(function (en) {
+      if (seen.has(en.id)) { results.push({ id: en.id, status: 'duplicate' }); return; }
+      const day = Utilities.parseDate(en.date, tz, 'yyyy-MM-dd'); // midnight in the sheet's zone
+      const targets = en.who === 'Both' ? DRINKERS : [en.who];
+      const rows = targets.map(function (d) {
+        const sh = ss.getSheetByName(d);
+        const r = sh.getLastRow() + 1;
+        sh.getRange(r, 1, 1, 3).setValues([[day, safeText_(en.brewery), safeText_(en.name)]]);
+        sh.getRange(r, 1).setNumberFormat('M/d/yyyy');
+        return { drinker: d, row: r };
+      });
+      log.appendRow([en.id, new Date(), en.who, day, safeText_(en.brewery), safeText_(en.name), en.menuKey, user.email]);
+      seen.add(en.id);
+      results.push({ id: en.id, status: 'saved', rows: rows });
+    });
+    SpreadsheetApp.flush();
+    return { results: results };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Records a match-review decision: is a history name the same beer as a menu item?
+ * Upserts on (history brewery, history name, menu key).
+ */
+function saveAlias_(alias, user) {
+  if (!alias) throw apiError_('bad_request', 'Missing alias');
+  const hb = requireText_(alias.historyBrewery, 'historyBrewery', 120);
+  const hn = requireText_(alias.historyName, 'historyName', 160);
+  const mk = requireText_(alias.menuKey, 'menuKey', 300);
+  const verdict = String(alias.verdict || '');
+  if (verdict !== 'same' && verdict !== 'different') throw apiError_('bad_request', 'verdict must be "same" or "different"');
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw apiError_('busy', 'Another save is in progress, try again');
+  try {
+    const sh = ensureTab_(SpreadsheetApp.getActive(), ALIAS_TAB, ALIAS_HEADERS, false);
+    const row = [safeText_(hb), safeText_(hn), mk, verdict, user.email, new Date()];
+    const last = sh.getLastRow();
+    if (last > 1) {
+      const vals = sh.getRange(2, 1, last - 1, 3).getValues();
+      for (let i = 0; i < vals.length; i++) {
+        if (stripQuote_(vals[i][0]) === hb && stripQuote_(vals[i][1]) === hn && vals[i][2] === mk) {
+          sh.getRange(i + 2, 1, 1, row.length).setValues([row]);
+          return { alias: { historyBrewery: hb, historyName: hn, menuKey: mk, verdict: verdict }, status: 'updated' };
+        }
+      }
+    }
+    sh.appendRow(row);
+    return { alias: { historyBrewery: hb, historyName: hn, menuKey: mk, verdict: verdict }, status: 'created' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reads                                                               */
+/* ------------------------------------------------------------------ */
+
+function readHistory_(ss, tab) {
+  const sh = ss.getSheetByName(tab);
+  if (!sh) throw apiError_('config', 'Missing tab ' + tab);
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  const tz = ss.getSpreadsheetTimeZone();
+  return sh.getRange(2, 1, last - 1, 3).getValues()
+    .map(function (r, i) {
+      return { row: i + 2, date: isoDate_(r[0], tz), brewery: stripQuote_(r[1]), name: stripQuote_(r[2]) };
+    })
+    .filter(function (h) { return h.brewery || h.name; });
+}
+
+function readAliases_(ss) {
+  const sh = ss.getSheetByName(ALIAS_TAB);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 4).getValues()
+    .filter(function (r) { return r[0] || r[1]; })
+    .map(function (r) {
+      return { historyBrewery: stripQuote_(r[0]), historyName: stripQuote_(r[1]), menuKey: String(r[2]), verdict: String(r[3]) };
+    });
+}
+
+/** Reads the menu by header name, so column order in the menu sheet doesn't matter. */
+function readMenu_() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('menu_v1');
+  if (cached) return JSON.parse(cached);
+
+  const id = prop_('MENU_SPREADSHEET_ID', true);
+  const tabName = prop_('MENU_TAB', false) || 'Beer Menu';
+  const sh = SpreadsheetApp.openById(id).getSheetByName(tabName);
+  if (!sh) throw apiError_('config', 'Menu tab "' + tabName + '" not found');
+  const values = sh.getDataRange().getDisplayValues();
+  const head = values.shift().map(function (h) { return String(h).trim().toLowerCase(); });
+  const col = function (name) { return head.indexOf(name); };
+  const c = {
+    section: col('section'), category: col('category / origin'), brewery: col('brewery'), name: col('beer name'),
+    listing: col('menu listing'), style: col('style code'), abv: col('abv (%)'), volume: col('volume (oz)'),
+    origin: col('origin code'), price: col('price ($)'), isNew: col('new addition'), notes: col('notes')
+  };
+  if (c.brewery < 0 || c.name < 0) throw apiError_('config', 'Menu tab needs "Brewery" and "Beer Name" columns');
+  const get = function (row, i) { return i < 0 ? '' : String(row[i] || '').trim(); };
+
+  const menu = values
+    .filter(function (r) { return get(r, c.name) && EXCLUDED_MENU_SECTIONS.indexOf(get(r, c.section).toLowerCase()) < 0; })
+    .map(function (r) {
+      const brewery = get(r, c.brewery), name = get(r, c.name);
+      return {
+        key: menuKey_(brewery, name),
+        section: get(r, c.section), category: get(r, c.category), brewery: brewery, name: name,
+        listing: get(r, c.listing), style: get(r, c.style), abv: get(r, c.abv), volumeOz: get(r, c.volume),
+        origin: get(r, c.origin), price: get(r, c.price),
+        isNew: /^(yes|true)$/i.test(get(r, c.isNew)), notes: get(r, c.notes)
+      };
+    });
+  try { cache.put('menu_v1', JSON.stringify(menu), 600); } catch (e) { /* over the 100 KB cache limit: skip caching */ }
+  return menu;
+}
+
+/* ------------------------------------------------------------------ */
+/* Auth                                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Verifies a Google ID token with Google's tokeninfo endpoint, then checks the
+ * audience, issuer, expiry and verified email against ALLOWED_USERS.
+ * Verified tokens are cached until shortly before they expire.
+ */
+function verifyIdToken_(token) {
+  if (!token || typeof token !== 'string') throw apiError_('unauthenticated', 'Sign in again');
+  const cache = CacheService.getScriptCache();
+  const key = 'tok_' + Utilities.base64EncodeWebSafe(
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token, Utilities.Charset.UTF_8));
+  const hit = cache.get(key);
+  if (hit) return JSON.parse(hit);
+
+  const res = UrlFetchApp.fetch('https://oauth2.googleapis.com/tokeninfo', {
+    method: 'post', payload: { id_token: token }, muteHttpExceptions: true
+  });
+  if (res.getResponseCode() !== 200) throw apiError_('unauthenticated', 'Sign-in expired, sign in again');
+  const claims = JSON.parse(res.getContentText());
+
+  if (claims.aud !== prop_('CLIENT_ID', true)) throw apiError_('unauthenticated', 'Token was issued for another app');
+  if (claims.iss !== 'accounts.google.com' && claims.iss !== 'https://accounts.google.com') throw apiError_('unauthenticated', 'Bad token issuer');
+  const exp = Number(claims.exp);
+  if (!exp || exp * 1000 <= Date.now()) throw apiError_('unauthenticated', 'Sign-in expired, sign in again');
+  if (String(claims.email_verified) !== 'true') throw apiError_('forbidden', 'Email not verified');
+
+  const email = String(claims.email || '').toLowerCase();
+  const drinker = allowedUsers_()[email];
+  if (!drinker) throw apiError_('forbidden', email + ' is not allowed to use this app');
+
+  const user = { email: email, drinker: drinker, name: claims.given_name || drinker };
+  const ttl = Math.floor(exp - Date.now() / 1000) - 60;
+  if (ttl > 0) cache.put(key, JSON.stringify(user), Math.min(ttl, 21600));
+  return user;
+}
+
+function allowedUsers_() {
+  const out = {};
+  prop_('ALLOWED_USERS', true).split(',').forEach(function (pair) {
+    const parts = pair.split('=');
+    const email = (parts[0] || '').trim().toLowerCase();
+    const drinker = (parts[1] || '').trim();
+    if (!email) return;
+    if (DRINKERS.indexOf(drinker) < 0) throw apiError_('config', 'ALLOWED_USERS: "' + drinker + '" must be one of ' + DRINKERS.join(', '));
+    out[email] = drinker;
+  });
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Validation and helpers                                              */
+/* ------------------------------------------------------------------ */
+
+function validateEntry_(en) {
+  if (!en || typeof en !== 'object') throw apiError_('bad_request', 'Bad entry');
+  const id = String(en.id || '');
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) throw apiError_('bad_request', 'Bad entry id');
+  const who = String(en.who || '');
+  if (who !== 'Both' && DRINKERS.indexOf(who) < 0) throw apiError_('bad_request', 'who must be James, Rachel or Both');
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(en.date || ''));
+  if (!m) throw apiError_('bad_request', 'date must be YYYY-MM-DD');
+  const dateObj = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (dateObj.getMonth() !== Number(m[2]) - 1) throw apiError_('bad_request', 'Not a real date');
+  if (dateObj.getFullYear() < 2021 || dateObj.getTime() > Date.now() + 36 * 3600 * 1000) throw apiError_('bad_request', 'Date out of range');
+  return {
+    id: id, who: who, date: en.date, dateObj: dateObj,
+    brewery: requireText_(en.brewery, 'brewery', 120),
+    name: requireText_(en.name, 'name', 160),
+    menuKey: en.menuKey ? String(en.menuKey).slice(0, 300) : ''
+  };
+}
+
+function requireText_(v, field, max) {
+  const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  if (!s) throw apiError_('bad_request', field + ' is required');
+  if (s.length > max) throw apiError_('bad_request', field + ' is too long');
+  return s;
+}
+
+/** Stops a value starting with = + - @ from being read as a formula. */
+function safeText_(s) { return /^[=+\-@]/.test(s) ? "'" + s : s; }
+function stripQuote_(v) { return String(v == null ? '' : v).replace(/^'/, '').trim(); }
+
+/** Must match menuKey() in the front end's challenge.js. */
+function menuKey_(brewery, name) { return normalize_(brewery) + '|' + normalize_(name); }
+function normalize_(s) {
+  return String(s || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/[‘’']/g, '').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function isoDate_(v, tz) {
+  if (v instanceof Date) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(v).trim());
+  if (m) return m[3] + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2);
+  return String(v || '');
+}
+
+function columnValues_(sh, col) {
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  return sh.getRange(2, col, last - 1, 1).getValues().map(function (r) { return String(r[0]); });
+}
+
+function ensureTab_(ss, name, headers, hidden) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    if (hidden) sh.hideSheet();
+  }
+  return sh;
+}
+
+function prop_(key, required) {
+  const v = PropertiesService.getScriptProperties().getProperty(key);
+  if (required && !v) throw apiError_('config', 'Script property ' + key + ' is not set');
+  return v ? v.trim() : '';
+}
+
+function parseBody_(e) {
+  try { return JSON.parse((e && e.postData && e.postData.contents) || '{}'); }
+  catch (x) { throw apiError_('bad_request', 'Body must be JSON'); }
+}
+
+function apiError_(code, message) { const e = new Error(message); e.code = code; return e; }
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
