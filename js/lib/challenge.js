@@ -145,32 +145,42 @@ export function matchHistoryToMenu(history, menu, aliases = []) {
  * spelling variants that point at the same menu item.
  */
 export function distinctBeerCount(history, aliases = []) {
-  const sameAs = new Map(aliases.filter(a => a.verdict === 'same')
-    .map(a => [`${normalize(a.historyBrewery)}|${normalize(a.historyName)}`, a.menuKey]));
+  const resolve = sameResolver(aliases);
   const seen = new Set();
   for (const h of history) {
     if (IGNORE_BREWERIES.has(normalize(h.brewery))) continue;
-    const k = `${normalize(h.brewery)}|${normalize(h.name)}`;
-    seen.add(sameAs.get(k) ?? k);
+    seen.add(resolve(historyKey(h)).key);
   }
   return seen.size;
 }
 
+const historyKey = (h) => `${normalize(h.brewery)}|${normalize(h.name)}`;
+
 /**
- * Entries that count as one beer for the Centennial Club, so you can check them.
- * Returns [{ entries: [{...historyRow, alias}] }] for every group with 2+ entries.
- * alias is set when a "same beer" answer from the review merged that row;
- * entries without one were merged because the names match after cleanup.
+ * Follows "same beer" answers to one key per beer. An answer can point at a menu item
+ * or at another history row (a spelling variant), and that row may itself point at a
+ * menu item, so this follows the chain. Returns { key, alias } (the first alias used).
  */
-export function findRepeats(history, aliases = []) {
+function sameResolver(aliases) {
   const sameAs = new Map(aliases.filter(a => a.verdict === 'same')
     .map(a => [`${normalize(a.historyBrewery)}|${normalize(a.historyName)}`, a]));
+  return (key) => {
+    let k = key, first = null;
+    for (let i = 0; i < 5; i++) {
+      const a = sameAs.get(k);
+      if (!a || a.menuKey === k) break;
+      first = first || a; k = a.menuKey;
+    }
+    return { key: k, alias: first };
+  };
+}
+
+export function findRepeats(history, aliases = []) {
+  const resolve = sameResolver(aliases);
   const groups = new Map();
   for (const h of history) {
     if (IGNORE_BREWERIES.has(normalize(h.brewery))) continue;
-    const k = `${normalize(h.brewery)}|${normalize(h.name)}`;
-    const alias = sameAs.get(k) ?? null;
-    const gk = alias ? alias.menuKey : k;
+    const { key: gk, alias } = resolve(historyKey(h));
     if (!groups.has(gk)) groups.set(gk, []);
     groups.get(gk).push({ ...h, alias });
   }
@@ -178,6 +188,38 @@ export function findRepeats(history, aliases = []) {
   return [...groups.values()].filter(g => g.length > 1)
     .map(entries => ({ entries: entries.sort((a, b) => a.date.localeCompare(b.date)) }))
     .sort((a, b) => b.entries.at(-1).date.localeCompare(a.entries.at(-1).date));
+}
+
+/**
+ * Pairs of history rows that are probably the same beer spelled two ways
+ * ("O'Dell Sipping Tropical" and "ODell Sippein Tropical"), which would otherwise
+ * count twice. Each pair is asked once; the answer is saved like any alias, with the
+ * earlier row's key standing in for the menu key.
+ */
+export function possibleRepeats(history, aliases = []) {
+  const resolve = sameResolver(aliases);
+  const decided = new Set(aliases.map(a => `${normalize(a.historyBrewery)}|${normalize(a.historyName)}>${a.menuKey}`));
+  const rows = history.filter(h => !h.pending && !IGNORE_BREWERIES.has(normalize(h.brewery)))
+    .slice().sort((a, b) => a.date.localeCompare(b.date));
+  const bare = (b) => normalize(b).replace(/\b(brewing|brewery|co|company|s)\b/g, '').replace(/ /g, '');
+  const out = [], seenPair = new Set();
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      const a = rows[i], b = rows[j];
+      const ka = historyKey(a), kb = historyKey(b);
+      if (ka === kb || resolve(ka).key === resolve(kb).key) continue;
+      if (decided.has(`${kb}>${ka}`) || decided.has(`${ka}>${kb}`)) continue;
+      if (similarity(bare(a.brewery), bare(b.brewery)) < 0.8) continue;
+      const na = normalize(a.name), nb = normalize(b.name);
+      const ns = nameScore(na, nb);
+      if (ns <= 0.3) continue; // different numbers mean different beers
+      // close names, or the same words with a spelling slip ("Sipping" vs "Sippein")
+      const close = ns >= 0.85 || similarity(na, nb) >= 0.85;
+      const pair = `${ka}>${kb}`;
+      if (close && !seenPair.has(pair)) { seenPair.add(pair); out.push({ earlier: a, later: b }); }
+    }
+  }
+  return out;
 }
 
 /** { count, reached: tier|null, next: tier|null, toGo } */

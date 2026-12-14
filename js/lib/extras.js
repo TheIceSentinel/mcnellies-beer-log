@@ -154,23 +154,22 @@ export function tasteProfile(history, drinkers, menuFor = () => undefined) {
  * you've marked down still appear now and then, so there's room to be surprised.
  * Picking for both: a style one of you dislikes is held back even if the other loves it.
  *
- * Specials (from parseSpecials): a Pint Night or Beer Geek Special that starts in
- * the next week is held back, so it's still new on its night. One running today
- * gets its own lane and comes up most of the time.
+ * Specials (from parseSpecials): any Pint Night or Beer Geek Special beer that's still
+ * coming up this month is locked until its day, so it's still new when it's on special.
+ * You can still log one by hand. One running today gets its own lane and comes up
+ * most of the time. Once a special has passed, the beer is fair game again.
  * opts: { exclude: Set of keys already suggested, rand, history, menuFor, specials, today }.
  * Returns { item, style, reason, special? } or null.
  */
-export const HOLD_DAYS = 7;
 export const SPECIAL_SHARE = 0.6;
 
 export function pickForMe(menu, tried, targets, opts = {}) {
   const { exclude = new Set(), rand = Math.random, history = {}, menuFor, specials = [], today = '' } = opts;
   const prof = tasteProfile(history, targets, menuFor);
-  const soonLimit = today ? addDays(today, HOLD_DAYS) : '';
   const runningNow = new Map(), held = new Map();
   for (const sp of today ? specials : []) {
     if (sp.start <= today && today <= sp.end) runningNow.set(sp.item.key, sp);
-    else if (sp.start > today && sp.start <= soonLimit && !held.has(sp.item.key)) held.set(sp.item.key, sp);
+    else if (sp.start > today && !held.has(sp.item.key)) held.set(sp.item.key, sp);
   }
   for (const k of runningNow.keys()) held.delete(k); // on special now: go ahead
   const pool = menu.filter(m => !exclude.has(m.key)
@@ -211,7 +210,6 @@ export function pickForMe(menu, tried, targets, opts = {}) {
 }
 
 const clamp = (x) => Math.max(-1.5, Math.min(1.5, x));
-const addDays = (day, n) => iso(new Date(new Date(day + 'T12:00:00').getTime() + n * 86400000));
 const shortDate = (day) => new Date(day + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
 function specialReason(sp, today) {
@@ -219,11 +217,10 @@ function specialReason(sp, today) {
   return `it’s the Beer Geek Special${sp.price ? ` (${sp.price})` : ''} through ${shortDate(sp.end)}${sp.end === today ? ', last day' : ''}`;
 }
 
-/** Untried specials starting within HOLD_DAYS, which Pick for me is saving for their day. */
+/** Untried specials still to come, which Pick for me is saving for their day. */
 export function heldSpecials(specials, tried, targets, today) {
-  const soonLimit = addDays(today, HOLD_DAYS);
   const running = new Set(specials.filter(s => s.start <= today && today <= s.end).map(s => s.item.key));
-  return specials.filter(s => s.start > today && s.start <= soonLimit && !running.has(s.item.key)
+  return specials.filter(s => s.start > today && !running.has(s.item.key)
     && targets.some(dr => !tried[dr].has(s.item.key)));
 }
 function weighted(list, w, rand) {

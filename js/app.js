@@ -1,7 +1,7 @@
 import { CONFIG } from './config.js';
 import { SheetsAdapter, newEntryId } from './data/data-layer.js';
 import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, promptSilently, signOut } from './auth.js';
-import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats } from './lib/challenge.js';
+import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats, possibleRepeats } from './lib/challenge.js';
 import { RATINGS, ratingEmoji, ratingLabel } from './lib/ratings.js';
 import { barNight, stdDrinks, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
 
@@ -87,10 +87,13 @@ function derived() {
       else reviewMap.get(k).drinkers.push(dr);
     }
   }
-  const repeats = {};
-  for (const dr of d.drinkers) repeats[dr] = findRepeats(history[dr], d.aliases);
+  const repeats = {}, maybeRepeats = {};
+  for (const dr of d.drinkers) {
+    repeats[dr] = findRepeats(history[dr], d.aliases);
+    maybeRepeats[dr] = possibleRepeats(history[dr], d.aliases);
+  }
   memo.key = key;
-  memo.val = { history, tried, counts, repeats, review: [...reviewMap.values()].sort((a, b) => b.score - a.score) };
+  memo.val = { history, tried, counts, repeats, maybeRepeats, review: [...reviewMap.values()].sort((a, b) => b.score - a.score) };
   return memo.val;
 }
 
@@ -210,6 +213,14 @@ function decideAlias(idx, verdict) {
   const r = derived().review[idx];
   if (!r) return;
   saveAliasDecision({ historyBrewery: r.hist.brewery, historyName: r.hist.name, menuKey: r.item.key, verdict });
+}
+
+/** Spelling variants on the Repeats screen: the answer is saved like a menu alias. */
+function decideRepeat(dr, idx, verdict) {
+  const p = derived().maybeRepeats[dr]?.[idx];
+  if (!p) return;
+  saveAliasDecision({ historyBrewery: p.later.brewery, historyName: p.later.name,
+    menuKey: `${normalize(p.earlier.brewery)}|${normalize(p.earlier.name)}`, verdict });
 }
 
 /** "Not the same beer" on the Repeats screen: flips a wrong "same" answer to "different". */
@@ -617,7 +628,8 @@ function viewHistory(dv) {
     ${failed}
     <button type="button" class="linkcard" data-action="go" data-val="repeats">
       <span class="lc-text"><span class="lc-title">Repeats: ${drinkers().map(dr => `${esc(dr)} ${dv.repeats[dr].length}`).join(' · ')}</span>
-        <span class="lc-sub">Beers that count once toward the club. Check or split them.</span></span>
+        <span class="lc-sub">${(() => { const n = drinkers().reduce((t, dr) => t + dv.maybeRepeats[dr].length, 0);
+          return n ? `${n} possible repeat${n > 1 ? 's' : ''} spelled differently need a quick check.` : 'Beers that count once toward the club. Check or split them.'; })()}</span></span>
       <span class="lc-go">View<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></span>
     </button>
     <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -633,7 +645,15 @@ function viewRepeats(dv) {
     <p class="lede">Each group counts as one beer toward the Centennial Club. Rows joined by a “same beer” answer can be split again; rows with matching names are true repeats. Nothing in James or Rachel’s tab changes.</p>
     ${drinkers().map(dr => {
       const groups = dv.repeats[dr];
+      const maybe = dv.maybeRepeats[dr];
       return `<h3 class="group">${esc(dr)} · ${groups.length} repeat${groups.length === 1 ? '' : 's'}</h3>
+      ${maybe.length ? `<p class="lede">Maybe the same beer, spelled differently. Each one counts separately until you say they're the same.</p>
+        ${maybe.map((p, i) => `<div class="card">
+          <div class="pair"><span class="beer">${esc(p.earlier.brewery)} ${esc(p.earlier.name)}</span><span class="meta">${esc(fmtDate(p.earlier.date))}</span></div>
+          <div class="pair"><span class="beer">${esc(p.later.brewery)} ${esc(p.later.name)}</span><span class="meta">${esc(fmtDate(p.later.date))}</span></div>
+          <div class="two"><button type="button" class="primary" data-action="rep-same" data-key="${esc(dr)}" data-val="${i}">Same beer</button>
+            <button type="button" class="secondary" data-action="rep-diff" data-key="${esc(dr)}" data-val="${i}">Different</button></div>
+        </div>`).join('')}` : ''}
       ${groups.length ? groups.map((g, gi) => `
         <div class="card">
           ${g.entries.map((e, ei) => `
@@ -723,6 +743,8 @@ document.addEventListener('click', (ev) => {
     case 'more': state.histLimit += 200; render(); break;
     case 'alias': decideAlias(Number(val), btn.dataset.verdict); break;
     case 'unmerge': unmerge(key, Number(val), Number(btn.dataset.entry)); break;
+    case 'rep-same': decideRepeat(key, Number(val), 'same'); break;
+    case 'rep-diff': decideRepeat(key, Number(val), 'different'); break;
     case 'pickme': pickBeer(); break;
     case 'special':
       state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
