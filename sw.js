@@ -1,10 +1,10 @@
 // App shell cache so the log opens at the bar with no signal.
 // Data calls (script.google.com) and Google sign-in always go to the network.
-const VERSION = 'mbl-v5';
+const VERSION = 'mbl-v6';
 const SHELL = [
   './', './index.html', './css/app.css', './manifest.webmanifest',
   './js/app.js', './js/auth.js', './js/config.js', './js/data/data-layer.js', './js/lib/challenge.js', './js/lib/extras.js',
-  './icons/icon-192.png', './icons/icon-512.png'
+  './icons/icon-192.png', './icons/icon-512.png', './icons/mark.svg'
 ];
 
 self.addEventListener('install', (e) => {
@@ -23,7 +23,8 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (url.origin === self.location.origin) {
     // network first so a new version shows up right away; cache when offline
-    e.respondWith(fetch(req).then(res => {
+    // no-cache: always ask GitHub Pages if the file changed, instead of trusting its 10-minute browser cache
+    e.respondWith(fetch(req, { cache: 'no-cache' }).then(res => {
       const copy = res.clone();
       caches.open(VERSION).then(c => c.put(req, copy));
       return res;

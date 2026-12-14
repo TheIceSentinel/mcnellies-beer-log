@@ -19,22 +19,19 @@ svg { stroke: currentColor; fill: none; stroke-width: 2; }
 /* header */
 .top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: calc(12px + env(safe-area-inset-top)) 16px 12px; background: var(--bg); border-bottom: 1px solid var(--line); }
-.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); }
-/* app mark: brass pint glass with "100", same as the home-screen icon */
-.mark { width: 30px; height: 30px; flex: none; }
-.mark .glass { fill: #1C3626; stroke: var(--brass); stroke-width: 2.4; stroke-linejoin: round; }
-.mark .foam { fill: var(--ink); stroke: none; }
-.mark text { fill: var(--brass); stroke: none; font: 700 10.5px var(--serif); }
-.mark.big { width: 72px; height: 72px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; text-decoration: none; color: var(--ink); }
+/* app mark: icons/mark.svg, the same art as the home-screen icon */
+.mark { width: 34px; height: 34px; flex: none; display: block; }
+.mark.big { width: 80px; height: 80px; }
 .clover { width: 26px; height: 26px; }
 .clover circle { fill: var(--clover); stroke: none; }
 .clover path { stroke: var(--brass); stroke-linecap: round; }
 .clover.big { width: 64px; height: 64px; }
-.brand-text { display: flex; flex-direction: column; }
+.brand-text { display: flex; flex-direction: column; min-width: 0; }
 .brand-name { font: 700 21px/1.1 var(--serif); }
-.brand-sub { font-size: 10.5px; letter-spacing: 1.4px; text-transform: uppercase; color: var(--brass); }
-.status { display: flex; align-items: center; gap: 6px; border: 0; background: none; color: var(--muted); font-size: 12px; min-height: 44px; padding: 0 4px; cursor: pointer; }
-.status .dot { width: 8px; height: 8px; border-radius: 4px; background: var(--good); }
+.brand-sub { font-size: clamp(9px, 2.6vw, 10.5px); letter-spacing: 0.9px; text-transform: uppercase; color: var(--brass); white-space: nowrap; }
+.status { display: flex; align-items: center; gap: 6px; flex-shrink: 1; min-width: 0; text-align: right; line-height: 1.2; border: 0; background: none; color: var(--muted); font-size: 12px; min-height: 44px; padding: 0 4px; cursor: pointer; }
+.status .dot { flex: none; width: 8px; height: 8px; border-radius: 4px; background: var(--good); }
 .status.busy .dot { background: var(--brass); }
 .status.warn .dot { background: var(--bad); }
 

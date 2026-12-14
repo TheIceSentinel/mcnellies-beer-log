@@ -634,7 +634,7 @@ function viewReview(dv) {
 
 function viewSignIn() {
   return `<div class="pad stack center">
-    <svg class="mark big" viewBox="0 0 40 40" aria-hidden="true"><path class="glass" d="M8 5h24l-3 31H11z"/><path class="foam" d="M8.6 5h22.8l-.9 6.5H9.5z"/><text x="20" y="28" text-anchor="middle">100</text></svg>
+    <img class="mark big" src="icons/mark.svg" alt="" width="80" height="80">
     <h2>Sign in to load your beers</h2>
     <p class="lede">Only James and Rachel’s Google accounts can open the log.</p>
     <div id="gsi-btn"></div>
@@ -726,7 +726,17 @@ onAuthChange((u) => { if (u) { state.error = null; scheduleSync(0); } render(); 
 setInterval(() => { if (!state.syncing) { const s = statusText(); $('#status-text').textContent = s.text; } }, 30000);
 
 /* ---------- start ---------- */
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  // when a new version takes over, reload once so the new code runs
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !reloaded) { reloaded = true; location.reload(); }
+  });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+    .then(reg => document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); }))
+    .catch(() => {});
+}
 render();
 if (tokenFresh()) scheduleSync(0);
 else if (state.data) promptSilently();
