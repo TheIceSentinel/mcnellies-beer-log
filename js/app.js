@@ -3,7 +3,8 @@ import { SheetsAdapter, newEntryId } from './data/data-layer.js';
 import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, promptSilently, signOut } from './auth.js';
 import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats, possibleRepeats } from './lib/challenge.js';
 import { RATINGS, ratingEmoji, ratingLabel } from './lib/ratings.js';
-import { barNight, stdDrinks, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
+import { menuPour, menuAbv, rowStd, fmtOz, POUR_CHOICES } from './lib/pour.js';
+import { barNight, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
 const store = {
@@ -22,7 +23,7 @@ const state = {
   view: store.get('view', 'log'),
   who: store.get('who', null),
   q: '', selectedKey: null, date: barNight(), manual: false, pick: null, picked: [],
-  edit: null, editConfirm: false, editBusy: false, rate: {},
+  edit: null, editConfirm: false, editBusy: false, rate: {}, pour: null, abv: '', day: null,
   ntWho: 'Both', ntSection: 'All',
   histWho: 'Both', histQ: '', histLimit: 120,
   syncing: false, error: null, undo: null
@@ -63,13 +64,13 @@ const memo = { key: null, val: null };
 function derived() {
   const d = state.data;
   if (!d) return null;
-  const key = `${state.lastSync}|${state.outbox.length}|${d.aliases.map(a => a.menuKey + a.verdict).join(",").length}:${d.aliases.length}:${d.aliases.filter(a => a.verdict === "same").length}|${state.outbox.map(e => e.id).join(',')}`;
+  const key = `${state.lastSync}|${state.outbox.length}|${d.aliases.map(a => a.menuKey + a.verdict).join(",").length}:${d.aliases.length}:${d.aliases.filter(a => a.verdict === "same").length}|${state.outbox.map(e => `${e.id}:${e.date}:${e.pour ?? ''}:${e.abv ?? ''}:${JSON.stringify(e.ratings || {})}`).join(',')}`;
   if (memo.key === key) return memo.val;
 
   const history = {};
   for (const dr of d.drinkers) {
     const pending = state.outbox.filter(e => targetsOf(e.who).includes(dr))
-      .map(e => ({ date: e.date, brewery: e.brewery, name: e.name, rating: e.ratings?.[dr] ?? '', pending: true, id: e.id }));
+      .map(e => ({ date: e.date, brewery: e.brewery, name: e.name, rating: e.ratings?.[dr] ?? '', pour: e.pour ?? '', abv: e.abv ?? '', pending: true, id: e.id }));
     history[dr] = d.history[dr].concat(pending);
   }
   const tried = {}, counts = {}, reviewMap = new Map();
@@ -124,7 +125,8 @@ async function sync({ full = true } = {}) {
     const ready = state.outbox.filter(e => !state.undo || e.id !== state.undo.id);
     for (const entry of ready) {
       try {
-        await api.logEntries([entry]);   // 'saved' or 'duplicate' both mean it's in the sheet
+        const res = await api.logEntries([entry]);   // 'saved' or 'duplicate' both mean it's in the sheet
+        if (res?.results?.some(x => x.rows?.some(r => r.warning))) toast(`${entry.name} saved, but its date didn’t stick. Check the sheet.`);
         state.outbox = state.outbox.filter(e => e.id !== entry.id);
         persist();
       } catch (err) {
@@ -159,23 +161,27 @@ async function sync({ full = true } = {}) {
 /* ---------- actions ---------- */
 function logSelected() {
   const d = state.data;
-  let brewery, name, key = '';
+  let brewery, name, key = '', item = null;
   if (state.manual) {
     brewery = $('#m-brewery')?.value.trim();
     name = $('#m-name')?.value.trim();
     if (!brewery || !name) return toast('Add both a brewery and a beer name');
   } else {
-    const item = d.menu.find(m => m.key === state.selectedKey);
+    item = d.menu.find(m => m.key === state.selectedKey);
     if (!item) return;
     brewery = item.brewery; name = item.name; key = item.key;
   }
+  // keep what was actually poured with the row, so standard drinks survive next month's menu
+  const mp = menuPour(item);
+  const pour = state.pour ?? (mp.source === 'menu' && mp.oz <= 40 ? mp.oz : '');
+  const abv = state.abv !== '' ? Number(state.abv) : (menuAbv(item) ?? '');
   const who = state.who || 'Both';
   const ratings = Object.fromEntries(targetsOf(who).map(d => [d, state.rate[d] || '']));
-  const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, ratings, createdAt: Date.now() };
+  const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, ratings, pour, abv, createdAt: Date.now() };
   state.outbox.push(entry);
   persist();
   state.undo = { id: entry.id, until: Date.now() + UNDO_MS };
-  state.selectedKey = null; state.q = ''; state.manual = false; state.pick = null; state.picked = []; state.rate = {};
+  state.selectedKey = null; state.q = ''; state.manual = false; state.pick = null; state.picked = []; state.rate = {}; state.pour = null; state.abv = '';
   toast(`Logged ${name} for ${who === 'Both' ? 'both of you' : who}`, true);
   scheduleSync(UNDO_MS + 200);
   render();
@@ -333,12 +339,11 @@ function specialsBlock(dv) {
   }).join('')}</section>`;
 }
 
-function tonightEntries(dv) {
-  const night = barNight();
+function dayEntries(dv, day) {
   return drinkers().map(dr => {
-    const rows = dv.history[dr].filter(h => h.date === night).map(h => {
+    const rows = dv.history[dr].filter(h => h.date === day).map(h => {
       const item = menuItemFor(state.data.menu, h.brewery, h.name);
-      return { ...h, item, std: stdDrinks(item) };
+      return { ...h, item, ...rowStd(h, item) };
     });
     const known = rows.filter(r => r.std != null);
     return { dr, rows, std: known.reduce((a, r) => a + r.std, 0), unknown: rows.length - known.length };
@@ -346,28 +351,50 @@ function tonightEntries(dv) {
 }
 
 function tonightCard(dv) {
-  const t = tonightEntries(dv);
+  const t = dayEntries(dv, barNight());
   const n = t.reduce((a, x) => a + x.rows.length, 0);
   const summary = t.map(x => `${x.dr} ${x.rows.length}${x.rows.length ? ` · ${x.std.toFixed(1)} std${x.unknown ? '+' : ''}` : ''}`).join('   ');
-  return `<button type="button" class="linkcard" data-action="go" data-val="tonight">
+  return `<button type="button" class="linkcard" data-action="open-day" data-val="">
     <span class="lc-text"><span class="lc-title">Tonight${n ? '' : ': nothing logged yet'}</span><span class="lc-sub">${esc(summary)}</span></span>
     <span class="lc-go">View<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></span>
   </button>`;
 }
 
-function viewTonight(dv) {
-  const t = tonightEntries(dv);
+/** Days with anything logged, newest first. */
+function loggedDays(dv) {
+  return [...new Set(drinkers().flatMap(dr => dv.history[dr].map(h => h.date)).filter(Boolean))].sort().reverse();
+}
+
+function viewDay(dv) {
+  const night = barNight();
+  const day = state.day || night;
+  const t = dayEntries(dv, day);
+  const days = loggedDays(dv);
+  const earlier = days.find(d => d < day), later = [...days].reverse().find(d => d > day && d <= night);
+  const isTonight = day === night;
+  const detail = (r) => {
+    const bits = [esc(r.brewery)];
+    if (r.abv != null) bits.push(`${esc(r.abv)}%`);
+    if (r.oz != null) bits.push(`${r.assumed ? '~' : ''}${esc(fmtOz(r.oz))}${r.assumed ? ' assumed' : ''}`);
+    if (r.missing.length) bits.push(`no ${r.missing.join(' or ')}`);
+    return bits.join(' · ');
+  };
   return `<div class="pad stack">
-    <div class="title-row"><h2>Tonight</h2><button type="button" class="linkish" data-action="go" data-val="log">Back to log</button></div>
-    <p class="lede">${esc(fmtDate(barNight(), true))}. Anything logged before 4 a.m. counts toward the night before.</p>
+    <div class="title-row"><h2>${isTonight ? 'Tonight' : esc(fmtDate(day))}</h2><button type="button" class="linkish" data-action="go" data-val="log">Back to log</button></div>
+    <div class="day-nav">
+      <button type="button" class="secondary" data-action="open-day" data-val="${esc(earlier || '')}" ${earlier ? '' : 'disabled'} aria-label="Earlier day with beers">‹ ${earlier ? esc(fmtDate(earlier).replace(/, \d{4}$/, '')) : 'Earlier'}</button>
+      <label class="sr" for="day-pick">Pick a day</label><input id="day-pick" type="date" value="${esc(day)}" max="${night}">
+      <button type="button" class="secondary" data-action="open-day" data-val="${esc(later || '')}" ${later ? '' : 'disabled'} aria-label="Later day with beers">${later ? esc(later === night ? 'Tonight' : fmtDate(later).replace(/, \d{4}$/, '')) : 'Later'} ›</button>
+    </div>
+    <p class="lede">${esc(fmtDate(day, true))}.${isTonight ? ' Anything logged before 4 a.m. counts toward the night before.' : ''}</p>
     ${t.map(x => `
-      <h3 class="group">${esc(x.dr)} · ${x.rows.length} beer${x.rows.length === 1 ? '' : 's'} · ${x.std.toFixed(1)} standard drinks${x.unknown ? ` + ${x.unknown} with no pour size on the menu` : ''}</h3>
+      <h3 class="group">${esc(x.dr)} · ${x.rows.length} beer${x.rows.length === 1 ? '' : 's'} · ${x.std.toFixed(1)} standard drinks${x.unknown ? ` + ${x.unknown} missing a pour or ABV` : ''}</h3>
       ${x.rows.length ? `<ul class="rows">${x.rows.map(r => `<li class="row">
-        <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${esc(r.brewery)}${r.item?.abv ? ` · ${esc(r.item.abv)}%` : ''}${r.item?.volumeOz ? ` · ${esc(parseFloat(r.item.volumeOz))} oz` : ''}</span></div>
+        <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${detail(r)}</span></div>
         ${r.rating ? `<span class="rate-show" title="${esc(ratingLabel(r.rating))}">${ratingEmoji(r.rating)}</span>` : ''}
         <span class="std">${r.std == null ? '?' : r.std.toFixed(1)}</span>
-        ${r.pending ? '<span class="badge warn">Waiting</span>' : ''}</li>`).join('')}</ul>` : '<p class="empty">Nothing yet.</p>'}`).join('')}
-    <p class="lede small">A US standard drink is 0.6 fl oz of pure alcohol, so a 16 oz pour at 5% is 1.3. Smaller traditional glassware has no size on the menu, so those beers show “?”.</p>
+        ${r.pending ? '<span class="badge warn">Waiting</span>' : ''}</li>`).join('')}</ul>` : '<p class="empty">Nothing logged.</p>'}`).join('')}
+    <p class="lede small">A US standard drink is 0.6 fl oz of pure alcohol, so a 16 oz pour at 5% is 1.3. Pours come from what you logged, then the menu, then a standard assumption (“~”): 16 oz for a draft pint, 10 oz for McNellie’s small traditional glassware. Fix a row in History to add a missing pour or ABV.</p>
   </div>`;
 }
 
@@ -400,7 +427,7 @@ function openEdit(i) {
   const refs = state.histRefs?.[i];
   if (!refs) return;
   const f = refs[0];
-  state.edit = { refs: refs.map(r => ({ ...r, on: true, newRating: r.rating || '' })), date: f.date, brewery: f.brewery, name: f.name };
+  state.edit = { refs: refs.map(r => ({ ...r, on: true, newRating: r.rating || '' })), date: f.date, brewery: f.brewery, name: f.name, pour: f.pour ?? '', abv: f.abv ?? '' };
   state.editConfirm = false;
   state.view = 'edit';
   window.scrollTo(0, 0);
@@ -413,7 +440,10 @@ function editTargets() {
 
 async function saveEdit() {
   const e = state.edit;
-  const set = { date: e.date, brewery: String(e.brewery).trim(), name: String(e.name).trim() };
+  const set = { date: e.date, brewery: String(e.brewery).trim(), name: String(e.name).trim(),
+    pour: e.pour === '' || e.pour == null ? '' : Number(e.pour), abv: e.abv === '' || e.abv == null ? '' : Number(e.abv) };
+  if (set.pour !== '' && !(set.pour >= 1 && set.pour <= 40)) return toast('Pour should be between 1 and 40 oz');
+  if (set.abv !== '' && !(set.abv >= 0 && set.abv <= 20)) return toast('ABV should be between 0 and 20%');
   if (!set.date || !set.brewery || !set.name) return toast('Date, brewery and beer are all needed');
   const targets = editTargets();
   if (!targets.length) return toast('Pick whose entry to change');
@@ -496,10 +526,35 @@ function viewEdit() {
     <label class="field"><span>Date</span><input id="e-date" type="date" value="${esc(e.date)}" max="${today()}"></label>
     <label class="field"><span>Brewery</span><input id="e-brewery" value="${esc(e.brewery)}" autocomplete="off"></label>
     <label class="field"><span>Beer</span><input id="e-name" value="${esc(e.name)}" autocomplete="off"></label>
+    <div class="two">
+      <label class="field"><span>Pour (oz)</span><input id="e-pour" type="number" inputmode="decimal" step="0.1" min="1" max="40" value="${esc(e.pour)}" placeholder="${esc(menuPour(menuItemFor(state.data.menu, e.brewery, e.name)).oz ?? '')}"></label>
+      <label class="field"><span>ABV %</span><input id="e-abv" type="number" inputmode="decimal" step="0.1" min="0" max="20" value="${esc(e.abv)}" placeholder="${esc(menuAbv(menuItemFor(state.data.menu, e.brewery, e.name)) ?? '')}"></label>
+    </div>
     <button type="button" class="primary" data-action="edit-save" ${state.editBusy ? 'disabled' : ''}>${state.editBusy ? 'Saving…' : `Save for ${esc(whoText)}`}</button>
     <button type="button" class="danger${state.editConfirm ? ' armed' : ''}" data-action="edit-delete" ${state.editBusy ? 'disabled' : ''}>${state.editConfirm ? `Tap again to delete for ${esc(whoText)}` : 'Delete this entry'}</button>
     <p class="lede small">Changes go straight to the James and Rachel tabs. The old values are copied to the _Log tab first, so nothing is lost.</p>
   </div>`;
+}
+
+function pourSection(item) {
+  const mp = menuPour(item);
+  const cur = state.pour ?? mp.oz;
+  const other = state.pour != null && !POUR_CHOICES.some(c => c.oz === state.pour);
+  const note = state.pour != null ? `${fmtOz(state.pour)} poured.`
+    : mp.source === 'menu' ? `From the menu: ${fmtOz(mp.oz)}.`
+    : mp.source === 'assumed' ? `Assuming ${mp.why.replace(/, assumed.*$/, '')}: ${fmtOz(mp.oz)}. Tap a size if yours was different.`
+    : 'The menu doesn’t give a size. Pick one so the standard drinks add up.';
+  const needAbv = menuAbv(item) == null;
+  return `<section class="stack-sm" aria-label="Pour">
+    <span class="label">Pour</span>
+    <div class="chips" role="group" aria-label="Pour size">${POUR_CHOICES.map(c =>
+      `<button type="button" class="chip" data-action="pour" data-val="${c.oz}" aria-pressed="${cur === c.oz}">${esc(c.label)}</button>`).join('')}</div>
+    <p class="note${mp.source === 'unknown' && state.pour == null ? ' warn' : ''}">${esc(note)}</p>
+    <div class="two">
+      <label class="field"><span>Other size (oz)</span><input id="pour-oz" type="number" inputmode="decimal" step="0.1" min="1" max="40" value="${other ? esc(state.pour) : ''}"></label>
+      ${needAbv ? `<label class="field"><span>ABV % (not on the menu)</span><input id="abv" type="number" inputmode="decimal" step="0.1" min="0" max="20" value="${esc(state.abv)}"></label>` : `<p class="note">ABV ${esc(menuAbv(item))}% from the menu.</p>`}
+    </div>
+  </section>`;
 }
 
 function viewLog(dv) {
@@ -527,6 +582,7 @@ function viewLog(dv) {
       </section>
       <section id="results" class="stack-sm" aria-label="Menu matches">${searchResults(dv)}</section>`}
     ${(state.manual || sel) ? targetsOf(who).map(d => ratingPicker(`${d}’s rating`, 'rate', d, state.rate[d] || '')).join('') : ''}
+    ${(state.manual || sel) ? pourSection(state.manual ? null : sel) : ''}
     <label class="date-row"><span>Date</span><input id="date" type="date" value="${esc(state.date)}" max="${today()}"></label>
   </div>
   <div class="cta"><button type="button" class="primary" data-action="log" ${state.manual || sel ? '' : 'disabled'}>${esc(label)}${who === 'Both' ? ' for both' : ` for ${esc(who)}`}</button></div>`;
@@ -588,7 +644,7 @@ function historyRows(dv) {
   for (const dr of want) {
     for (const h of dv.history[dr]) {
       const k = `${h.date}|${normalize(h.brewery)}|${normalize(h.name)}`;
-      const ref = { drinker: dr, row: h.row, date: h.date, brewery: h.brewery, name: h.name, rating: h.rating || '', pending: !!h.pending, id: h.id };
+      const ref = { drinker: dr, row: h.row, date: h.date, brewery: h.brewery, name: h.name, rating: h.rating || '', pour: h.pour ?? '', abv: h.abv ?? '', pending: !!h.pending, id: h.id };
       if (!byKey.has(k)) byKey.set(k, { ...h, who: [dr], refs: [ref], order: h.row ?? 1e9 });
       else { byKey.get(k).who.push(dr); byKey.get(k).refs.push(ref); }
     }
@@ -603,7 +659,7 @@ function historyRows(dv) {
   state.histRefs = rows.map(r => r.refs);
   let html = `<p class="count">${total} entr${total === 1 ? 'y' : 'ies'}</p><ul class="rows">`;
   for (const [ri, r] of rows.entries()) {
-    if (r.date !== last) { html += `</ul><h3 class="group">${esc(fmtDate(r.date, true))}</h3><ul class="rows">`; last = r.date; }
+    if (r.date !== last) { html += `</ul><h3 class="group"><button type="button" class="linkish day-link" data-action="open-day" data-val="${esc(r.date)}">${esc(fmtDate(r.date, true))} ›</button></h3><ul class="rows">`; last = r.date; }
     const both = r.who.length > 1;
     html += `<li><button type="button" class="row row-btn" data-action="edit-open" data-val="${ri}" aria-label="Fix or delete ${esc(r.brewery)} ${esc(r.name)}">
       <span class="avatar ${both ? 'both' : r.who[0] === drinkers()[0] ? 'a' : 'b'}" aria-label="${esc(r.who.join(' and '))}">${both ? 'J+R' : initial(r.who[0])}</span>
@@ -714,7 +770,7 @@ function render() {
   if (view === 'edit' && !state.edit) { state.view = 'history'; return render(); }
   document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' || view === 'edit' ? 'history' : view === 'tonight' ? 'log' : view) ? 'page' : 'false'));
   const active = document.activeElement?.id;
-  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewTonight(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
+  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewDay(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
   if (active === 'q' || active === 'hq') { const el = $('#' + active); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
 }
 
@@ -731,8 +787,10 @@ document.addEventListener('click', (ev) => {
     case 'go':
       ev.preventDefault();
       state.view = val; store.set('view', val); window.scrollTo(0, 0); render(); break;
+    case 'pour': { const oz = Number(val); state.pour = state.pour === oz ? null : oz; render(); break; }
+    case 'open-day': state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
     case 'pick':
-      state.selectedKey = state.selectedKey === key ? null : key; render(); break;
+      state.selectedKey = state.selectedKey === key ? null : key; state.pour = null; state.abv = ''; render(); break;
     case 'quicklog':
       state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
       state.view = 'log'; store.set('view', 'log'); state.manual = false; window.scrollTo(0, 0); render(); break;
@@ -768,6 +826,11 @@ document.addEventListener('input', (ev) => {
   if (t.id === 'q') { state.q = t.value; state.selectedKey = null; const dv = derived(); $('#results').innerHTML = searchResults(dv); const b = $('.cta .primary'); if (b) { b.disabled = true; b.textContent = `Pick a beer${(state.who || 'Both') === 'Both' ? ' for both' : ` for ${state.who}`}`; } }
   if (t.id === 'hq') { state.histQ = t.value; $('#hist-list').innerHTML = historyRows(derived()); }
   if (t.id === 'date') { state.date = t.value || barNight(); }
+  if (t.id === 'pour-oz') { const n = parseFloat(t.value); state.pour = Number.isFinite(n) && n > 0 ? n : null; }
+  if (t.id === 'abv') state.abv = t.value;
+  if (t.id === 'day-pick' && t.value) { state.day = t.value; render(); }
+  if (state.edit && t.id === 'e-pour') state.edit.pour = t.value;
+  if (state.edit && t.id === 'e-abv') state.edit.abv = t.value;
   if (state.edit && t.id === 'e-date') state.edit.date = t.value;
   if (state.edit && t.id === 'e-brewery') state.edit.brewery = t.value;
   if (state.edit && t.id === 'e-name') state.edit.name = t.value;

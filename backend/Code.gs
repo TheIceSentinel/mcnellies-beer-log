@@ -21,10 +21,13 @@ const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Nam
 const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
 const EXCLUDED_MENU_SECTIONS = ['beer mixes'];
 const MAX_ENTRIES_PER_CALL = 50;
-const API_VERSION = 3;
+const API_VERSION = 4;
 /** Ratings live in column D of each drinker's tab. Blank means neutral. */
 const RATING_WORDS = { love: 'Love', like: 'Like', dislike: 'Dislike', hate: 'Hate' };
 const RATING_HEADER = 'Rating';
+// v4: what was poured, when the menu doesn't say or you had a different size (columns E and F).
+const POUR_HEADER = 'Pour (oz)';
+const ABV_HEADER = 'ABV %';
 
 /* ------------------------------------------------------------------ */
 /* HTTP entry points                                                   */
@@ -133,11 +136,13 @@ function logEntries_(entries, user) {
       const targets = en.who === 'Both' ? DRINKERS : [en.who];
       const rows = targets.map(function (d) {
         const sh = ss.getSheetByName(d);
-        ensureRatingColumn_(sh);
+        ensureExtraColumns_(sh);
         const r = sh.getLastRow() + 1;
-        sh.getRange(r, 1, 1, 4).setValues([[day, safeText_(en.brewery), safeText_(en.name), ratingWord_(en.ratings[d])]]);
+        sh.getRange(r, 1, 1, 6).setValues([[day, safeText_(en.brewery), safeText_(en.name), ratingWord_(en.ratings[d]), en.pour, en.abv]]);
         sh.getRange(r, 1).setNumberFormat('M/d/yyyy');
-        return { drinker: d, row: r };
+        const out = { drinker: d, row: r };
+        if (!confirmDate_(sh, r, day)) out.warning = 'date_not_saved';
+        return out;
       });
       log.appendRow([en.id, new Date(), en.who, day, safeText_(en.brewery), safeText_(en.name), en.menuKey, user.email,
         'add', rows.map(function (x) { return x.drinker + ':' + x.row; }).join(','), '']);
@@ -209,6 +214,8 @@ function changeRows_(changes, user, mode) {
       const v = validateEntry_({ id: 'edit-check', who: c.drinker, date: c.set && c.set.date, brewery: c.set && c.set.brewery, name: c.set && c.set.name });
       set = { date: v.date, brewery: v.brewery, name: v.name };
       if (c.set && c.set.rating !== undefined) set.rating = validateRating_(c.set.rating);
+      if (c.set && c.set.pour !== undefined) set.pour = optionalNumber_(c.set.pour, 'pour', 1, 40);
+      if (c.set && c.set.abv !== undefined) set.abv = optionalNumber_(c.set.abv, 'abv', 0, 20);
     }
     return { drinker: c.drinker, row: row, expect: expect, set: set };
   });
@@ -223,8 +230,9 @@ function changeRows_(changes, user, mode) {
     clean.forEach(function (c) {
       const sh = ss.getSheetByName(c.drinker);
       if (c.row > sh.getLastRow()) throw apiError_('conflict', 'That row is gone. Refresh and try again');
-      const v = sh.getRange(c.row, 1, 1, 4).getValues()[0];
-      const cur = { date: isoDate_(v[0], tz), brewery: stripQuote_(v[1]), name: stripQuote_(v[2]), rating: String(v[3] == null ? '' : v[3]) };
+      const v = sh.getRange(c.row, 1, 1, 6).getValues()[0];
+      const cur = { date: isoDate_(v[0], tz), brewery: stripQuote_(v[1]), name: stripQuote_(v[2]), rating: String(v[3] == null ? '' : v[3]),
+        pour: v[4] === '' ? '' : v[4], abv: v[5] === '' ? '' : v[5] };
       if (cur.date !== c.expect.date || cur.brewery !== c.expect.brewery || cur.name !== c.expect.name) {
         throw apiError_('conflict', c.drinker + "'s row " + c.row + ' changed in the sheet. Refresh and try again');
       }
@@ -238,7 +246,11 @@ function changeRows_(changes, user, mode) {
         const day = Utilities.parseDate(c.set.date, tz, 'yyyy-MM-dd');
         c.sheet.getRange(c.row, 1, 1, 3).setValues([[day, safeText_(c.set.brewery), safeText_(c.set.name)]]);
         c.sheet.getRange(c.row, 1).setNumberFormat('M/d/yyyy');
+        confirmDate_(c.sheet, c.row, day);
         if (c.set.rating !== undefined) { ensureRatingColumn_(c.sheet); c.sheet.getRange(c.row, 4).setValue(ratingWord_(c.set.rating)); }
+        if (c.set.pour !== undefined || c.set.abv !== undefined) ensureExtraColumns_(c.sheet);
+        if (c.set.pour !== undefined) c.sheet.getRange(c.row, 5).setValue(c.set.pour);
+        if (c.set.abv !== undefined) c.sheet.getRange(c.row, 6).setValue(c.set.abv);
       } else {
         c.sheet.deleteRow(c.row);
       }
@@ -274,9 +286,10 @@ function readHistory_(ss, tab) {
   const last = sh.getLastRow();
   if (last < 2) return [];
   const tz = ss.getSpreadsheetTimeZone();
-  return sh.getRange(2, 1, last - 1, 4).getValues()
+  return sh.getRange(2, 1, last - 1, 6).getValues()
     .map(function (r, i) {
-      return { row: i + 2, date: isoDate_(r[0], tz), brewery: stripQuote_(r[1]), name: stripQuote_(r[2]), rating: ratingCode_(r[3]) };
+      return { row: i + 2, date: isoDate_(r[0], tz), brewery: stripQuote_(r[1]), name: stripQuote_(r[2]), rating: ratingCode_(r[3]),
+        pour: typeof r[4] === 'number' ? r[4] : '', abv: typeof r[5] === 'number' ? r[5] : '' };
     })
     .filter(function (h) { return h.brewery || h.name; });
 }
@@ -400,7 +413,9 @@ function validateEntry_(en) {
     brewery: requireText_(en.brewery, 'brewery', 120),
     name: requireText_(en.name, 'name', 160),
     menuKey: en.menuKey ? String(en.menuKey).slice(0, 300) : '',
-    ratings: validateRatings_(en.ratings)
+    ratings: validateRatings_(en.ratings),
+    pour: optionalNumber_(en.pour, 'pour', 1, 40),
+    abv: optionalNumber_(en.abv, 'abv', 0, 20)
   };
 }
 
@@ -430,6 +445,42 @@ function ratingCode_(v) {
 function ratingWord_(code) { return code ? RATING_WORDS[code] : ''; }
 
 /** Puts "Rating" in D1 if it's empty; refuses to touch a column D that holds something else. */
+/** Rating, Pour (oz) and ABV % headers in D, E and F; refuses to overwrite anything else there. */
+function ensureExtraColumns_(sh) {
+  ensureRatingColumn_(sh);
+  [[5, POUR_HEADER], [6, ABV_HEADER]].forEach(function (p) {
+    const h = String(sh.getRange(1, p[0]).getValue()).trim();
+    if (h === p[1]) return;
+    if (h === '') { sh.getRange(1, p[0]).setValue(p[1]).setFontWeight('bold'); return; }
+    throw apiError_('config', sh.getName() + ' column ' + 'ABCDEF'.charAt(p[0] - 1) + ' is "' + h + '", expected "' + p[1] + '" or empty');
+  });
+}
+
+/**
+ * Makes sure the date really landed in column A. One logged row once came back with a
+ * blank date even though _Log had it, so check, and write it once more if needed.
+ */
+function confirmDate_(sh, r, day) {
+  const cell = sh.getRange(r, 1);
+  for (let i = 0; i < 2; i++) {
+    SpreadsheetApp.flush();
+    const v = cell.getValue();
+    if (v instanceof Date && v.getTime() === day.getTime()) return true;
+    cell.setValue(day).setNumberFormat('M/d/yyyy');
+  }
+  SpreadsheetApp.flush();
+  const v = cell.getValue();
+  return v instanceof Date && v.getTime() === day.getTime();
+}
+
+/** '' when missing; otherwise a number in range, rounded to 0.1. */
+function optionalNumber_(v, field, min, max) {
+  if (v === undefined || v === null || v === '') return '';
+  const n = Number(v);
+  if (!isFinite(n) || n < min || n > max) throw apiError_('bad_request', field + ' must be between ' + min + ' and ' + max);
+  return Math.round(n * 10) / 10;
+}
+
 function ensureRatingColumn_(sh) {
   const h = String(sh.getRange(1, 4).getValue()).trim();
   if (h === RATING_HEADER) return;
