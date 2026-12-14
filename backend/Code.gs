@@ -17,11 +17,11 @@
 const DRINKERS = ['James', 'Rachel'];
 const LOG_TAB = '_Log';
 const ALIAS_TAB = 'Aliases';
-const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Name', 'Menu Key', 'Logged By'];
+const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Name', 'Menu Key', 'Logged By', 'Action', 'Rows', 'Previous'];
 const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
 const EXCLUDED_MENU_SECTIONS = ['beer mixes'];
 const MAX_ENTRIES_PER_CALL = 50;
-const API_VERSION = 1;
+const API_VERSION = 2;
 
 /* ------------------------------------------------------------------ */
 /* HTTP entry points                                                   */
@@ -35,7 +35,7 @@ function doGet() {
 /**
  * All data calls. The client sends a text/plain POST body (a "simple" request,
  * so the browser skips the CORS preflight that Apps Script can't answer):
- *   { "action": "bootstrap" | "log" | "alias", "idToken": "<Google ID token>", ... }
+ *   { "action": "bootstrap" | "log" | "alias" | "edit" | "delete", "idToken": "<Google ID token>", ... }
  */
 function doPost(e) {
   try {
@@ -48,6 +48,9 @@ function doPost(e) {
         return json_(Object.assign({ ok: true }, logEntries_(req.entries, user)));
       case 'alias':
         return json_(Object.assign({ ok: true }, saveAlias_(req.alias, user)));
+      case 'edit':
+      case 'delete':
+        return json_(Object.assign({ ok: true }, changeRows_(req.changes, user, req.action)));
       default:
         throw apiError_('bad_request', 'Unknown action: ' + req.action);
     }
@@ -71,7 +74,7 @@ function setup() {
     if (!ss.getSheetByName(d)) throw new Error('Missing tab "' + d + '" in ' + ss.getName());
   });
   ensureTab_(ss, ALIAS_TAB, ALIAS_HEADERS, false);
-  ensureTab_(ss, LOG_TAB, LOG_HEADERS, false);
+  ensureLog_(ss);
 
   const clientId = prop_('CLIENT_ID', true);
   const users = allowedUsers_();
@@ -117,7 +120,7 @@ function logEntries_(entries, user) {
   if (!lock.tryLock(20000)) throw apiError_('busy', 'Another save is in progress, try again');
   try {
     const ss = SpreadsheetApp.getActive();
-    const log = ensureTab_(ss, LOG_TAB, LOG_HEADERS, false);
+    const log = ensureLog_(ss);
     const seen = new Set(columnValues_(log, 1));
     const tz = ss.getSpreadsheetTimeZone(); // may differ from the script's time zone
     const results = [];
@@ -132,7 +135,8 @@ function logEntries_(entries, user) {
         sh.getRange(r, 1).setNumberFormat('M/d/yyyy');
         return { drinker: d, row: r };
       });
-      log.appendRow([en.id, new Date(), en.who, day, safeText_(en.brewery), safeText_(en.name), en.menuKey, user.email]);
+      log.appendRow([en.id, new Date(), en.who, day, safeText_(en.brewery), safeText_(en.name), en.menuKey, user.email,
+        'add', rows.map(function (x) { return x.drinker + ':' + x.row; }).join(','), '']);
       seen.add(en.id);
       results.push({ id: en.id, status: 'saved', rows: rows });
     });
@@ -175,6 +179,83 @@ function saveAlias_(alias, user) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Fixes or removes existing rows in the James/Rachel tabs.
+ * changes: [{ drinker, row, expect: {date, brewery, name}, set?: {date, brewery, name} }], at most 2
+ * (one per drinker, for a beer you both had). Every row is checked against "expect"
+ * before anything is written; if any row no longer matches (someone edited the sheet,
+ * or rows moved), nothing changes and the call fails with "conflict".
+ * The old values of every changed row are written to _Log, so any change can be undone by hand.
+ */
+function changeRows_(changes, user, mode) {
+  if (!Array.isArray(changes) || changes.length < 1 || changes.length > DRINKERS.length) throw apiError_('bad_request', 'Send one change per drinker');
+  const seenDrinker = {};
+  const clean = changes.map(function (c) {
+    if (!c || DRINKERS.indexOf(c.drinker) < 0) throw apiError_('bad_request', 'Unknown drinker');
+    if (seenDrinker[c.drinker]) throw apiError_('bad_request', 'One change per drinker');
+    seenDrinker[c.drinker] = true;
+    const row = Number(c.row);
+    if (!Number.isInteger(row) || row < 2) throw apiError_('bad_request', 'Bad row');
+    const ex = c.expect || {};
+    const expect = { date: String(ex.date || ''), brewery: String(ex.brewery || '').trim(), name: String(ex.name || '').trim() };
+    let set = null;
+    if (mode === 'edit') {
+      const v = validateEntry_({ id: 'edit-check', who: c.drinker, date: c.set && c.set.date, brewery: c.set && c.set.brewery, name: c.set && c.set.name });
+      set = { date: v.date, brewery: v.brewery, name: v.name };
+    }
+    return { drinker: c.drinker, row: row, expect: expect, set: set };
+  });
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw apiError_('busy', 'Another save is in progress, try again');
+  try {
+    const ss = SpreadsheetApp.getActive();
+    const tz = ss.getSpreadsheetTimeZone();
+    const log = ensureLog_(ss);
+    // 1. check every row before touching any
+    clean.forEach(function (c) {
+      const sh = ss.getSheetByName(c.drinker);
+      if (c.row > sh.getLastRow()) throw apiError_('conflict', 'That row is gone. Refresh and try again');
+      const v = sh.getRange(c.row, 1, 1, 3).getValues()[0];
+      const cur = { date: isoDate_(v[0], tz), brewery: stripQuote_(v[1]), name: stripQuote_(v[2]) };
+      if (cur.date !== c.expect.date || cur.brewery !== c.expect.brewery || cur.name !== c.expect.name) {
+        throw apiError_('conflict', c.drinker + "'s row " + c.row + ' changed in the sheet. Refresh and try again');
+      }
+      c.cur = cur;
+      c.sheet = sh;
+    });
+    // 2. apply: edits in place, deletes bottom-up
+    const results = [];
+    clean.slice().sort(function (a, b) { return b.row - a.row; }).forEach(function (c) {
+      if (mode === 'edit') {
+        const day = Utilities.parseDate(c.set.date, tz, 'yyyy-MM-dd');
+        c.sheet.getRange(c.row, 1, 1, 3).setValues([[day, safeText_(c.set.brewery), safeText_(c.set.name)]]);
+        c.sheet.getRange(c.row, 1).setNumberFormat('M/d/yyyy');
+      } else {
+        c.sheet.deleteRow(c.row);
+      }
+      log.appendRow([Utilities.getUuid(), new Date(), c.drinker,
+        mode === 'edit' ? Utilities.parseDate(c.set.date, tz, 'yyyy-MM-dd') : '',
+        mode === 'edit' ? safeText_(c.set.brewery) : '', mode === 'edit' ? safeText_(c.set.name) : '',
+        '', user.email, mode, c.drinker + ':' + c.row, JSON.stringify(c.cur)]);
+      results.push({ drinker: c.drinker, row: c.row, status: mode === 'edit' ? 'edited' : 'deleted' });
+    });
+    SpreadsheetApp.flush();
+    return { results: results };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** The _Log tab, with the Action/Rows/Previous columns added if it predates them. */
+function ensureLog_(ss) {
+  const log = ensureTab_(ss, LOG_TAB, LOG_HEADERS, false);
+  if (String(log.getRange(1, 9).getValue()) !== 'Action') {
+    log.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]).setFontWeight('bold');
+  }
+  return log;
 }
 
 /* ------------------------------------------------------------------ */
