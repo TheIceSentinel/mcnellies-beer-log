@@ -14,11 +14,13 @@ const store = {
 
 const api = new SheetsAdapter({ endpoint: CONFIG.endpoint, getIdToken });
 const UNDO_MS = 6000;
+const SESSION_CAP = 3; // McNellie's counts three beers a session toward the club; for us that's a day
 
 const state = {
   data: store.get('data', null),       // last bootstrap from the backend
   outbox: store.get('outbox', []),     // logged here, not yet confirmed by the sheet
   failed: store.get('failed', []),     // refused by the backend; kept so nothing is lost silently
+  extras: store.get('extras', []),     // pour/ABV the sheet couldn't hold yet (backend before v4); written back later
   lastSync: store.get('lastSync', 0),
   view: store.get('view', 'log'),
   who: store.get('who', null),
@@ -52,6 +54,7 @@ function ago(ts) {
 }
 function persist() {
   store.set('outbox', state.outbox);
+  store.set('extras', state.extras);
   store.set('failed', state.failed);
   memo.key = null;
 }
@@ -64,14 +67,19 @@ const memo = { key: null, val: null };
 function derived() {
   const d = state.data;
   if (!d) return null;
-  const key = `${state.lastSync}|${state.outbox.length}|${d.aliases.map(a => a.menuKey + a.verdict).join(",").length}:${d.aliases.length}:${d.aliases.filter(a => a.verdict === "same").length}|${state.outbox.map(e => `${e.id}:${e.date}:${e.pour ?? ''}:${e.abv ?? ''}:${JSON.stringify(e.ratings || {})}`).join(',')}`;
+  const key = `${state.lastSync}|${state.outbox.length}|${d.aliases.map(a => a.menuKey + a.verdict).join(",").length}:${d.aliases.length}:${d.aliases.filter(a => a.verdict === "same").length}|x${state.extras.length}|${state.outbox.map(e => `${e.id}:${e.date}:${e.pour ?? ''}:${e.abv ?? ''}:${JSON.stringify(e.ratings || {})}`).join(',')}`;
   if (memo.key === key) return memo.val;
 
   const history = {};
   for (const dr of d.drinkers) {
     const pending = state.outbox.filter(e => targetsOf(e.who).includes(dr))
       .map(e => ({ date: e.date, brewery: e.brewery, name: e.name, rating: e.ratings?.[dr] ?? '', pour: e.pour ?? '', abv: e.abv ?? '', pending: true, id: e.id }));
-    history[dr] = d.history[dr].concat(pending);
+    const held = state.extras.filter(x => targetsOf(x.who).includes(dr));
+    const synced = held.length ? d.history[dr].map(h => {
+      const x = held.find(e => sameBeer(h, e));
+      return x ? { ...h, pour: h.pour === '' || h.pour == null ? x.pour : h.pour, abv: h.abv === '' || h.abv == null ? x.abv : h.abv, held: true } : h;
+    }) : d.history[dr];
+    history[dr] = synced.concat(pending);
   }
   const tried = {}, counts = {}, reviewMap = new Map();
   for (const dr of d.drinkers) {
@@ -127,6 +135,10 @@ async function sync({ full = true } = {}) {
       try {
         const res = await api.logEntries([entry]);   // 'saved' or 'duplicate' both mean it's in the sheet
         if (res?.results?.some(x => x.rows?.some(r => r.warning))) toast(`${entry.name} saved, but its date didn’t stick. Check the sheet.`);
+        // an older backend drops pour and ABV: keep them on this phone until it can take them
+        if ((state.data?.version ?? 0) < 4 && (entry.pour !== '' && entry.pour != null || entry.abv !== '' && entry.abv != null)) {
+          state.extras.push({ id: entry.id, who: entry.who, date: entry.date, brewery: entry.brewery, name: entry.name, pour: entry.pour ?? '', abv: entry.abv ?? '' });
+        }
         state.outbox = state.outbox.filter(e => e.id !== entry.id);
         persist();
       } catch (err) {
@@ -139,12 +151,13 @@ async function sync({ full = true } = {}) {
     }
     if (full) {
       const d = await api.load();
-      state.data = { drinkers: d.drinkers, history: d.history, menu: d.menu, aliases: d.aliases, user: d.user };
+      state.data = { drinkers: d.drinkers, history: d.history, menu: d.menu, aliases: d.aliases, user: d.user, version: d.version ?? 0 };
       state.lastSync = Date.now();
       store.set('data', state.data);
       store.set('lastSync', state.lastSync);
       if (!state.who) { state.who = d.user.drinker; store.set('who', state.who); }
       memo.key = null;
+      if (state.data.version >= 4 && state.extras.length) await backfillExtras();
     }
   } catch (err) {
     state.error = err.code === 'network' ? 'Can’t reach the sheet, will retry'
@@ -156,6 +169,34 @@ async function sync({ full = true } = {}) {
     state.syncing = false;
     render();
   }
+}
+
+/* ---------- pour/ABV held on this phone ---------- */
+const sameBeer = (h, x) => h.date === x.date && normalize(h.brewery) === normalize(x.brewery) && normalize(h.name) === normalize(x.name);
+
+/** The sheet row for a held entry, per drinker, that still has no pour or ABV. */
+function extraTargets(x) {
+  return targetsOf(x.who).map(dr => ({ dr, row: (state.data.history[dr] || []).find(h => sameBeer(h, x)) })).filter(t => t.row);
+}
+
+/** Once the backend can store them (v4), write held pours/ABVs into the sheet and forget them here. */
+async function backfillExtras() {
+  for (const x of [...state.extras]) {
+    const rows = extraTargets(x).filter(t => (x.pour !== '' && t.row.pour === '') || (x.abv !== '' && t.row.abv === ''));
+    try {
+      if (rows.length) {
+        await api.editEntries(rows.map(t => ({ drinker: t.dr, row: t.row.row,
+          expect: { date: t.row.date, brewery: t.row.brewery, name: t.row.name },
+          set: { date: t.row.date, brewery: t.row.brewery, name: t.row.name,
+            ...(x.pour !== '' && t.row.pour === '' ? { pour: x.pour } : {}), ...(x.abv !== '' && t.row.abv === '' ? { abv: x.abv } : {}) } })));
+        for (const t of rows) { if (x.pour !== '') t.row.pour = x.pour; if (x.abv !== '') t.row.abv = x.abv; }
+      }
+      if (extraTargets(x).length) state.extras = state.extras.filter(e => e.id !== x.id); // in the sheet now (or already was)
+    } catch (err) {
+      if (err.code !== 'conflict') throw err; // conflict: row changed; keep it here, try next sync
+    }
+  }
+  persist();
 }
 
 /* ---------- actions ---------- */
@@ -176,6 +217,13 @@ function logSelected() {
   const pour = state.pour ?? (mp.source === 'menu' && mp.oz <= 40 ? mp.oz : '');
   const abv = state.abv !== '' ? Number(state.abv) : (menuAbv(item) ?? '');
   const who = state.who || 'Both';
+  const day = state.date || barNight();
+  const dvNow = derived();
+  const over = targetsOf(who).filter(dr => dvNow.history[dr].filter(h => h.date === day).length >= SESSION_CAP);
+  if (over.length && state.capOk !== `${day}|${who}|${state.selectedKey || name}`) {
+    state.capOk = `${day}|${who}|${state.selectedKey || name}`;
+    return toast(`${over.join(' & ')} already ${over.length > 1 ? 'have' : 'has'} ${SESSION_CAP} for this day. Tap Log again to log it anyway.`);
+  }
   const ratings = Object.fromEntries(targetsOf(who).map(d => [d, state.rate[d] || '']));
   const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, ratings, pour, abv, createdAt: Date.now() };
   state.outbox.push(entry);
@@ -353,7 +401,7 @@ function dayEntries(dv, day) {
 function tonightCard(dv) {
   const t = dayEntries(dv, barNight());
   const n = t.reduce((a, x) => a + x.rows.length, 0);
-  const summary = t.map(x => `${x.dr} ${x.rows.length}${x.rows.length ? ` · ${x.std.toFixed(1)} std${x.unknown ? '+' : ''}` : ''}`).join('   ');
+  const summary = t.map(x => `${x.dr} ${x.rows.length}/${SESSION_CAP}${x.rows.length ? ` · ${x.std.toFixed(1)} std${x.unknown ? '+' : ''}` : ''}`).join('   ');
   return `<button type="button" class="linkcard" data-action="open-day" data-val="">
     <span class="lc-text"><span class="lc-title">Tonight${n ? '' : ': nothing logged yet'}</span><span class="lc-sub">${esc(summary)}</span></span>
     <span class="lc-go">View<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></span>
@@ -377,6 +425,7 @@ function viewDay(dv) {
     if (r.abv != null) bits.push(`${esc(r.abv)}%`);
     if (r.oz != null) bits.push(`${r.assumed ? '~' : ''}${esc(fmtOz(r.oz))}${r.assumed ? ' assumed' : ''}`);
     if (r.missing.length) bits.push(`no ${r.missing.join(' or ')}`);
+    if (r.held) bits.push('pour saved on this phone');
     return bits.join(' · ');
   };
   return `<div class="pad stack">
@@ -388,7 +437,7 @@ function viewDay(dv) {
     </div>
     <p class="lede">${esc(fmtDate(day, true))}.${isTonight ? ' Anything logged before 4 a.m. counts toward the night before.' : ''}</p>
     ${t.map(x => `
-      <h3 class="group">${esc(x.dr)} · ${x.rows.length} beer${x.rows.length === 1 ? '' : 's'} · ${x.std.toFixed(1)} standard drinks${x.unknown ? ` + ${x.unknown} missing a pour or ABV` : ''}</h3>
+      <h3 class="group">${esc(x.dr)} · ${x.rows.length} of ${SESSION_CAP} · ${x.std.toFixed(1)} standard drinks${x.unknown ? ` + ${x.unknown} missing a pour or ABV` : ''}</h3>
       ${x.rows.length ? `<ul class="rows">${x.rows.map(r => `<li class="row">
         <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${detail(r)}</span></div>
         ${r.rating ? `<span class="rate-show" title="${esc(ratingLabel(r.rating))}">${ratingEmoji(r.rating)}</span>` : ''}
@@ -458,6 +507,14 @@ async function saveEdit() {
   }
   if (saved.length) {
     if (!navigator.onLine) return toast('Fixing a saved entry needs a connection');
+    if ((state.data?.version ?? 0) < 4 && (set.pour !== '' || set.abv !== '')) {
+      // the sheet can't hold pour/ABV yet: keep them here, written back once it can
+      for (const r of saved) {
+        state.extras = state.extras.filter(x => !(x.who === r.drinker && sameBeer({ ...set }, x)));
+        state.extras.push({ id: `fix-${r.drinker}-${r.row}-${Date.now()}`, who: r.drinker, date: set.date, brewery: set.brewery, name: set.name, pour: set.pour, abv: set.abv });
+      }
+      persist();
+    }
     await runChange('edit', saved.map(r => ({ drinker: r.drinker, row: r.row, expect: { date: r.date, brewery: r.brewery, name: r.name }, set: { ...set, rating: r.newRating } })), 'Fixed');
   } else {
     toast('Fixed');
