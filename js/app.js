@@ -732,7 +732,7 @@ function filterBar(scope, items, facets, picked) {
     `<button type="button" class="chip on" data-action="f-toggle" data-key="${scope}|${f.id}" data-val="${esc(v)}" aria-label="Remove ${esc(f.label)} ${esc(v)}">${esc(v)} ×</button>`).join('')}
     <button type="button" class="linkish" data-action="f-clear" data-val="${scope}">Clear all</button></div>` : ''}
   ${open ? `<div class="fpanel">
-    ${opts.map((f, i) => `<details data-f="${scope}|${f.id}" ${(fOpenSections[`${scope}|${f.id}`] ?? (picked[f.id]?.length > 0 || i < 2)) ? 'open' : ''}>
+    ${opts.map((f, i) => `<details data-f="${scope}|${f.id}" ${(fOpenSections[`${scope}|${f.id}`] ?? (picked[f.id]?.length > 0 || i < 1)) ? 'open' : ''}>
       <summary>${esc(f.label)}${picked[f.id]?.length ? ` <span class="fcount">${picked[f.id].length}</span>` : ''}</summary>
       <div class="chips wrap${f.many ? ' tall' : ''}">${f.values.map(o => `<button type="button" class="chip" data-action="f-toggle" data-key="${scope}|${f.id}" data-val="${esc(o.value)}" aria-pressed="${!!picked[f.id]?.includes(o.value)}" ${o.count ? '' : 'disabled'}>${esc(o.value)} <span class="n">${o.count}</span></button>`).join('')}</div>
     </details>`).join('')}
