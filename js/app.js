@@ -4,7 +4,7 @@ import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, 
 import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats, possibleRepeats } from './lib/challenge.js';
 import { RATINGS, ratingEmoji, ratingLabel } from './lib/ratings.js';
 import { menuPour, menuAbv, rowStd, fmtOz, POUR_CHOICES } from './lib/pour.js';
-import { menuFacets, historyFacets, applyFilters, facetOptions, activeCount } from './lib/filters.js';
+import { menuFacets, historyFacets, applyFilters, facetOptions, activeCount, cleanPicked } from './lib/filters.js';
 import { barNight, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
@@ -668,7 +668,7 @@ function notTriedRows(dv) {
     }[state.mSort];
     groups.set(SORTS.menu.find(x => x[0] === state.mSort)?.[1] ?? '', items.slice().sort(by));
   } else for (const m of items) {
-    const g = m.section === 'Draught' || m.section === 'Bottles & Cans' ? `${m.section}: ${m.category}` : m.section;
+    const g = m.section === 'Draught' || m.section === 'Bottles & Cans' ? `${m.section}: ${m.category || m.style || 'Other'}` : m.section;
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(m);
   }
@@ -676,7 +676,7 @@ function notTriedRows(dv) {
     const t = dv.tried[dr].get(m.key);
     return `<span class="who-cell ${t ? 'had' : ''}">${t ? `${initial(dr)} ✓ ${esc(fmtDate(t.date))}` : `${initial(dr)} –`}</span>`;
   };
-  return `<p class="count">${items.length} beers</p>` + [...groups].map(([g, list]) => `
+  return `<p class="count">${items.length} beer${items.length === 1 ? '' : 's'}</p>` + [...groups].map(([g, list]) => `
     <h3 class="group">${esc(g)}</h3>
     <ul class="rows">${list.map(m => `
       <li class="row">
@@ -740,7 +740,18 @@ function filterBar(scope, items, facets, picked) {
   </div>` : ''}`;
 }
 
+/** Saved filters from an older version can name values that no longer exist; tidy them once per load. */
+let filtersCleaned = false;
+function cleanSavedFilters(dv) {
+  if (filtersCleaned || !state.data) return;
+  filtersCleaned = true;
+  state.mf = cleanPicked(state.data.menu, menuFacets(menuCtx()), state.mf); store.set('mf', state.mf);
+  const all = drinkers().flatMap(dr => withItems(dv.history[dr]));
+  state.hf = cleanPicked(all, historyFacets(), state.hf); store.set('hf', state.hf);
+}
+
 function viewNotTried(dv) {
+  cleanSavedFilters(dv);
   const reviewN = dv.review.length;
   return `<div class="pad stack">
     <div class="title-row"><h2>Not tried yet</h2><span class="kicker">December menu</span></div>
@@ -790,6 +801,7 @@ function historyRows(dv) {
 }
 
 function viewHistory(dv) {
+  cleanSavedFilters(dv);
   const failed = state.failed.length ? `<div class="notice bad">
       <strong>${state.failed.length} entr${state.failed.length > 1 ? 'ies' : 'y'} the sheet refused</strong>
       ${state.failed.map((f, i) => `<div class="failed-row">${esc(f.date)} · ${esc(f.brewery)} ${esc(f.name)} (${esc(f.who)}): ${esc(f.reason)}

@@ -131,3 +131,24 @@ export function facetOptions(items, facets, picked) {
 }
 
 export const activeCount = (picked) => Object.values(picked).reduce((t, v) => t + (v?.length || 0), 0);
+
+/**
+ * Drops picks that no longer exist (an older app version used other labels), and
+ * renames old type labels to the current ones. Returns a new picked object.
+ */
+export function cleanPicked(items, facets, picked) {
+  const out = {};
+  for (const f of facets) {
+    let vals = picked[f.id] || [];
+    if (f.id === 'family') vals = vals.map(v => {
+      const c = CORE_TYPES.find(t => t[1] === v);
+      return c ? `${c[1]} (${c[0]})` : (v === 'Cider' || v === 'Seltzer') ? 'Cider & seltzer' : v;
+    });
+    if (!vals.length) continue;
+    const known = new Set(f.always || []);
+    for (const x of items) for (const v of keysOf(f, x)) known.add(v);
+    vals = [...new Set(vals)].filter(v => known.has(v));
+    if (vals.length) out[f.id] = vals;
+  }
+  return out;
+}
