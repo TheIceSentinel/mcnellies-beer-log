@@ -4,6 +4,7 @@ import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, 
 import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress, findRepeats, possibleRepeats } from './lib/challenge.js';
 import { RATINGS, ratingEmoji, ratingLabel } from './lib/ratings.js';
 import { menuPour, menuAbv, rowStd, fmtOz, POUR_CHOICES } from './lib/pour.js';
+import { menuFacets, historyFacets, applyFilters, facetOptions, activeCount } from './lib/filters.js';
 import { barNight, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
@@ -26,7 +27,7 @@ const state = {
   who: store.get('who', null),
   q: '', selectedKey: null, date: barNight(), manual: false, pick: null, picked: [],
   edit: null, editConfirm: false, editBusy: false, rate: {}, pour: null, abv: '', day: null,
-  ntWho: 'Both', ntSection: 'All',
+  ntWho: 'Both', ntSection: 'All', mf: store.get('mf', {}), hf: store.get('hf', {}), fOpen: null, mSort: store.get('mSort', 'menu'), hSort: store.get('hSort', 'new'),
   histWho: 'Both', histQ: '', histLimit: 120,
   syncing: false, error: null, undo: null
 };
@@ -653,12 +654,20 @@ function notTriedRows(dv) {
   const keep = (m) => w === 'Both' ? !has(a, m) && !has(b, m)
     : w === 'Either' ? !has(a, m) || !has(b, m)
     : !has(w, m);
-  let items = d.menu.filter(keep);
-  if (state.ntSection === 'New this month') items = items.filter(m => m.isNew);
-  else if (state.ntSection !== 'All') items = items.filter(m => m.section === state.ntSection);
-  if (!items.length) return '<p class="empty">Nothing left here. Nice work.</p>';
+  let items = applyFilters(d.menu.filter(keep), menuFacets(menuCtx()), state.mf);
+  if (!items.length) return activeCount(state.mf) ? '<p class="empty">Nothing matches these filters.</p>' : '<p class="empty">Nothing left here. Nice work.</p>';
   const groups = new Map();
-  for (const m of items) {
+  const sorted = state.mSort !== 'menu';
+  if (sorted) {
+    const n = (v) => { const x = parseFloat(String(v ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(x) ? x : null; };
+    const by = {
+      'abv-desc': (a, b) => (n(b.abv) ?? -1) - (n(a.abv) ?? -1),
+      'abv-asc': (a, b) => (n(a.abv) ?? 99) - (n(b.abv) ?? 99),
+      'price-asc': (a, b) => (n(a.price) ?? 999) - (n(b.price) ?? 999),
+      'name': (a, b) => `${a.brewery} ${a.name}`.localeCompare(`${b.brewery} ${b.name}`)
+    }[state.mSort];
+    groups.set(SORTS.menu.find(x => x[0] === state.mSort)?.[1] ?? '', items.slice().sort(by));
+  } else for (const m of items) {
     const g = m.section === 'Draught' || m.section === 'Bottles & Cans' ? `${m.section}: ${m.category}` : m.section;
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(m);
@@ -673,7 +682,7 @@ function notTriedRows(dv) {
       <li class="row">
         <div class="row-main">
           <span class="beer">${esc(m.name)}${m.isNew ? ' <span class="badge new">NEW</span>' : ''}</span>
-          <span class="meta">${esc(m.brewery)}${m.abv ? ` · ${esc(m.abv)}%` : ''}${m.price ? ` · ${esc(m.price)}` : ''}</span>
+          <span class="meta">${esc(m.brewery)}${m.abv ? ` · ${esc(m.abv)}%` : ''}${m.volumeOz ? ` · ${esc(parseFloat(m.volumeOz))} oz` : ''}${m.price ? ` · ${esc(m.price)}` : ''}${sorted ? ` · ${esc(m.category || m.section)}` : ''}</span>
         </div>
         <div class="row-who">${cell(a, m)}${cell(b, m)}</div>
         <button type="button" class="round" data-action="quicklog" data-key="${esc(m.key)}" aria-label="Log ${esc(m.name)}">
@@ -681,15 +690,63 @@ function notTriedRows(dv) {
       </li>`).join('')}</ul>`).join('');
 }
 
+/* ---------- filters ---------- */
+const SORTS = {
+  menu: [['menu', 'Menu order'], ['abv-desc', 'Strongest first'], ['abv-asc', 'Lightest first'], ['price-asc', 'Cheapest first'], ['name', 'Brewery A–Z']],
+  hist: [['new', 'Newest first'], ['old', 'Oldest first']]
+};
+function menuCtx() {
+  const today = barNight();
+  return { specials: new Set(parseSpecials(state.data.menu, today).filter(s => s.end >= today).map(s => s.item.key)) };
+}
+function menuNotTriedBase(dv) {
+  const w = state.ntWho, [a, b] = drinkers();
+  const has = (dr, m) => dv.tried[dr].has(m.key);
+  return state.data.menu.filter(m => w === 'Both' ? !has(a, m) && !has(b, m) : w === 'Either' ? !has(a, m) || !has(b, m) : !has(w, m));
+}
+const itemCache = new WeakMap();
+function withItems(rows) {
+  return rows.map(h => {
+    if (!itemCache.has(h)) itemCache.set(h, { ...h, item: menuItemFor(state.data.menu, h.brewery, h.name) });
+    return itemCache.get(h);
+  });
+}
+const fOpenSections = {}; // which filter sections you've opened or closed, kept across redraws
+document.addEventListener('toggle', (ev) => { const k = ev.target?.dataset?.f; if (k) fOpenSections[k] = ev.target.open; }, true);
+
+/** One Filters button, a sort, and chips for what's on. The panel opens only when asked. */
+function filterBar(scope, items, facets, picked) {
+  const n = activeCount(picked);
+  const sortKey = scope === 'm' ? 'mSort' : 'hSort';
+  const sorts = SORTS[scope === 'm' ? 'menu' : 'hist'];
+  const on = facets.flatMap(f => (picked[f.id] || []).map(v => ({ f, v })));
+  const open = state.fOpen === scope;
+  const opts = open ? facetOptions(items, facets, picked) : [];
+  return `<div class="fbar">
+    <button type="button" class="pill${n ? ' on' : ''}" data-action="f-open" data-val="${scope}" aria-expanded="${open}">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Filters${n ? ` · ${n}` : ''}</button>
+    <label class="sr" for="${scope}-sort">Sort</label>
+    <select id="${scope}-sort" class="sort" data-sort="${sortKey}">${sorts.map(([v, l]) => `<option value="${v}" ${state[sortKey] === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+  </div>
+  ${on.length ? `<div class="chips wrap" aria-label="Filters on">${on.map(({ f, v }) =>
+    `<button type="button" class="chip on" data-action="f-toggle" data-key="${scope}|${f.id}" data-val="${esc(v)}" aria-label="Remove ${esc(f.label)} ${esc(v)}">${esc(v)} ×</button>`).join('')}
+    <button type="button" class="linkish" data-action="f-clear" data-val="${scope}">Clear all</button></div>` : ''}
+  ${open ? `<div class="fpanel">
+    ${opts.map((f, i) => `<details data-f="${scope}|${f.id}" ${(fOpenSections[`${scope}|${f.id}`] ?? (picked[f.id]?.length > 0 || i < 2)) ? 'open' : ''}>
+      <summary>${esc(f.label)}${picked[f.id]?.length ? ` <span class="fcount">${picked[f.id].length}</span>` : ''}</summary>
+      <div class="chips wrap${f.many ? ' tall' : ''}">${f.values.map(o => `<button type="button" class="chip" data-action="f-toggle" data-key="${scope}|${f.id}" data-val="${esc(o.value)}" aria-pressed="${!!picked[f.id]?.includes(o.value)}" ${o.count ? '' : 'disabled'}>${esc(o.value)} <span class="n">${o.count}</span></button>`).join('')}</div>
+    </details>`).join('')}
+    <button type="button" class="primary" data-action="f-open" data-val="${scope}">Show results</button>
+  </div>` : ''}`;
+}
+
 function viewNotTried(dv) {
-  const sections = ['All', 'New this month', ...new Set(state.data.menu.map(m => m.section))];
   const reviewN = dv.review.length;
   return `<div class="pad stack">
     <div class="title-row"><h2>Not tried yet</h2><span class="kicker">December menu</span></div>
-    ${reviewN ? `<button type="button" class="notice" data-action="go" data-val="review">${reviewN} name${reviewN > 1 ? 's' : ''} from your history need a quick check →</button>` : ''}
+    ${reviewN ? `<button type="button" class="notice" data-action="go" data-val="review">${reviewN} name${reviewN > 1 ? 's' : ''} from your history need${reviewN > 1 ? '' : 's'} a quick check →</button>` : ''}
     <section class="stack-sm"><span class="label">New to</span>${whoToggle('ntWho', state.ntWho, ['Both', 'Either', ...drinkers()])}</section>
-    <div class="chips" role="group" aria-label="Section">${sections.map(s =>
-      `<button type="button" class="chip" data-action="set" data-key="ntSection" data-val="${esc(s)}" aria-pressed="${s === state.ntSection}">${esc(s)}</button>`).join('')}</div>
+    ${filterBar('m', menuNotTriedBase(dv), menuFacets(menuCtx()), state.mf)}
     <div id="nt-list">${notTriedRows(dv)}</div>
   </div>`;
 }
@@ -698,8 +755,9 @@ function historyRows(dv) {
   const q = normalize(state.histQ);
   const want = state.histWho === 'Both' ? drinkers() : [state.histWho];
   const byKey = new Map();
+  const hFacets = historyFacets();
   for (const dr of want) {
-    for (const h of dv.history[dr]) {
+    for (const h of applyFilters(withItems(dv.history[dr]), hFacets, state.hf)) {
       const k = `${h.date}|${normalize(h.brewery)}|${normalize(h.name)}`;
       const ref = { drinker: dr, row: h.row, date: h.date, brewery: h.brewery, name: h.name, rating: h.rating || '', pour: h.pour ?? '', abv: h.abv ?? '', pending: !!h.pending, id: h.id };
       if (!byKey.has(k)) byKey.set(k, { ...h, who: [dr], refs: [ref], order: h.row ?? 1e9 });
@@ -709,6 +767,7 @@ function historyRows(dv) {
   let rows = [...byKey.values()];
   if (q) rows = rows.filter(r => normalize(`${r.brewery} ${r.name}`).includes(q));
   rows.sort((x, y) => y.date.localeCompare(x.date) || y.order - x.order);
+  if (state.hSort === 'old') rows.reverse();
   const total = rows.length;
   rows = rows.slice(0, state.histLimit);
   if (!rows.length) return '<p class="empty">No matches.</p>';
@@ -748,6 +807,7 @@ function viewHistory(dv) {
     <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
       <label class="sr" for="hq">Search history</label><input id="hq" type="search" placeholder="Search beer or brewery" value="${esc(state.histQ)}" autocomplete="off"></div>
     ${whoToggle('histWho', state.histWho, ['Both', ...drinkers()])}
+    ${filterBar('h', (state.histWho === 'Both' ? drinkers() : [state.histWho]).flatMap(dr => withItems(dv.history[dr])), historyFacets(), state.hf)}
     <div id="hist-list">${historyRows(dv)}</div>
   </div>`;
 }
@@ -844,6 +904,12 @@ document.addEventListener('click', (ev) => {
     case 'go':
       ev.preventDefault();
       state.view = val; store.set('view', val); window.scrollTo(0, 0); render(); break;
+    case 'f-open': state.fOpen = state.fOpen === val ? null : val; render(); break;
+    case 'f-clear': { const k = val === 'm' ? 'mf' : 'hf'; state[k] = {}; store.set(k, {}); render(); break; }
+    case 'f-toggle': {
+      const [scope, fid] = key.split('|'); const k = scope === 'm' ? 'mf' : 'hf';
+      const cur = new Set(state[k][fid] || []); cur.has(val) ? cur.delete(val) : cur.add(val);
+      state[k] = { ...state[k], [fid]: [...cur] }; store.set(k, state[k]); state.histLimit = 120; render(); break; }
     case 'pour': { const oz = Number(val); state.pour = state.pour === oz ? null : oz; render(); break; }
     case 'open-day': state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
     case 'pick':
@@ -876,6 +942,11 @@ document.addEventListener('click', (ev) => {
     case 'sync': scheduleSync(0); break;
     case 'signout': signOut(); render(); break;
   }
+});
+
+document.addEventListener('change', (ev) => {
+  const k = ev.target.dataset?.sort;
+  if (k) { state[k] = ev.target.value; store.set(k, state[k]); render(); }
 });
 
 document.addEventListener('input', (ev) => {
