@@ -5,6 +5,7 @@ import { menuKey, normalize, matchHistoryToMenu, distinctBeerCount, tierProgress
 import { RATINGS, ratingEmoji, ratingLabel } from './lib/ratings.js';
 import { menuPour, menuAbv, rowStd, fmtOz, POUR_CHOICES } from './lib/pour.js';
 import { menuFacets, historyFacets, applyFilters, facetOptions, activeCount, cleanPicked } from './lib/filters.js';
+import { flavorFamily, isNonAlcoholic } from './lib/extras.js';
 import { barNight, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
@@ -17,8 +18,10 @@ const api = new SheetsAdapter({ endpoint: CONFIG.endpoint, getIdToken });
 const UNDO_MS = 6000;
 const SESSION_CAP = 3; // McNellie's counts three beers a session toward the club; for us that's a day
 
+const cachedData = store.get('data', null);
+if (cachedData?.menu) cachedData.menu = cachedData.menu.filter(m => !isNonAlcoholic(m));
 const state = {
-  data: store.get('data', null),       // last bootstrap from the backend
+  data: cachedData,                    // last bootstrap from the backend
   outbox: store.get('outbox', []),     // logged here, not yet confirmed by the sheet
   failed: store.get('failed', []),     // refused by the backend; kept so nothing is lost silently
   extras: store.get('extras', []),     // pour/ABV the sheet couldn't hold yet (backend before v4); written back later
@@ -152,7 +155,7 @@ async function sync({ full = true } = {}) {
     }
     if (full) {
       const d = await api.load();
-      state.data = { drinkers: d.drinkers, history: d.history, menu: d.menu, aliases: d.aliases, user: d.user, version: d.version ?? 0 };
+      state.data = { drinkers: d.drinkers, history: d.history, menu: d.menu.filter(m => !isNonAlcoholic(m)), aliases: d.aliases, user: d.user, version: d.version ?? 0 };
       state.lastSync = Date.now();
       store.set('data', state.data);
       store.set('lastSync', state.lastSync);
@@ -325,7 +328,7 @@ function newnessBadge(item, dv, who) {
 }
 
 function itemMeta(item) {
-  return [item.brewery, item.section === 'Bottles & Cans' ? 'Bottle' : item.section, item.category, item.abv ? `${item.abv}%` : ''].filter(Boolean).map(esc).join(' · ');
+  return [item.brewery, item.section === 'Bottles & Cans' ? 'Bottle' : item.section, flavorFamily(item), item.abv ? `${item.abv}%` : ''].filter(Boolean).map(esc).join(' · ');
 }
 
 function searchResults(dv) {
@@ -335,7 +338,7 @@ function searchResults(dv) {
   let items;
   if (words.length) {
     items = d.menu.filter(m => {
-      const hay = normalize(`${m.brewery} ${m.name} ${m.listing} ${m.category}`);
+      const hay = normalize(`${m.brewery} ${m.name} ${m.listing} ${m.category} ${flavorFamily(m)} ${m.style}`);
       return words.every(w => hay.includes(w));
     }).slice(0, 25);
   } else {
@@ -668,7 +671,7 @@ function notTriedRows(dv) {
     }[state.mSort];
     groups.set(SORTS.menu.find(x => x[0] === state.mSort)?.[1] ?? '', items.slice().sort(by));
   } else for (const m of items) {
-    const g = m.section === 'Draught' || m.section === 'Bottles & Cans' ? `${m.section}: ${m.category || m.style || 'Other'}` : m.section;
+    const g = m.section === 'Draught' || m.section === 'Bottles & Cans' ? `${m.section}: ${flavorFamily(m) || 'Other'}` : m.section;
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(m);
   }
@@ -682,7 +685,7 @@ function notTriedRows(dv) {
       <li class="row">
         <div class="row-main">
           <span class="beer">${esc(m.name)}${m.isNew ? ' <span class="badge new">NEW</span>' : ''}</span>
-          <span class="meta">${esc(m.brewery)}${m.abv ? ` · ${esc(m.abv)}%` : ''}${m.volumeOz ? ` · ${esc(parseFloat(m.volumeOz))} oz` : ''}${m.price ? ` · ${esc(m.price)}` : ''}${sorted ? ` · ${esc(m.category || m.section)}` : ''}</span>
+          <span class="meta">${esc(m.brewery)}${m.abv ? ` · ${esc(m.abv)}%` : ''}${m.volumeOz ? ` · ${esc(parseFloat(m.volumeOz))} oz` : ''}${m.price ? ` · ${esc(m.price)}` : ''}${sorted ? ` · ${esc(flavorFamily(m) || m.section)}` : ''}</span>
         </div>
         <div class="row-who">${cell(a, m)}${cell(b, m)}</div>
         <button type="button" class="round" data-action="quicklog" data-key="${esc(m.key)}" aria-label="Log ${esc(m.name)}">

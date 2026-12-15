@@ -19,7 +19,7 @@ const LOG_TAB = '_Log';
 const ALIAS_TAB = 'Aliases';
 const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Name', 'Menu Key', 'Logged By', 'Action', 'Rows', 'Previous'];
 const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
-const EXCLUDED_MENU_SECTIONS = ['beer mixes'];
+const EXCLUDED_MENU_SECTIONS = ['beer mixes', 'non-alcoholics']; // v4: non-alcoholic items aren't part of the club
 const MAX_ENTRIES_PER_CALL = 50;
 const API_VERSION = 4;
 /** Ratings live in column D of each drinker's tab. Blank means neutral. */
@@ -307,7 +307,7 @@ function readAliases_(ss) {
 /** Reads the menu by header name, so column order in the menu sheet doesn't matter. */
 function readMenu_() {
   const cache = CacheService.getScriptCache();
-  const cached = cache.get('menu_v1');
+  const cached = cache.get('menu_v2');
   if (cached) return JSON.parse(cached);
 
   const id = prop_('MENU_SPREADSHEET_ID', true);
@@ -337,7 +337,7 @@ function readMenu_() {
         isNew: /^(yes|true)$/i.test(get(r, c.isNew)), notes: get(r, c.notes)
       };
     });
-  try { cache.put('menu_v1', JSON.stringify(menu), 600); } catch (e) { /* over the 100 KB cache limit: skip caching */ }
+  try { cache.put('menu_v2', JSON.stringify(menu), 600); } catch (e) { /* over the 100 KB cache limit: skip caching */ }
   return menu;
 }
 

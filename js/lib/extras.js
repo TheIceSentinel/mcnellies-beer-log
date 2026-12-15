@@ -110,10 +110,21 @@ const TASTE_GROUP = { Cider: 'Fruit Beers' };
 const tasteKey = (fam) => TASTE_GROUP[fam] || fam;
 
 /** McNellie's flavor family for a menu item or a history row (brewery + name). */
+// The menu's style codes. The "Category / Origin" column holds the type only for draft
+// beers (and spells it "Light and Refreshing"); for bottles it's the country or state.
+export const STYLE_CODES = { LR: 'Light & Refreshing', BA: 'Belgian Artistry', DR: 'Dark & Roasty', MT: 'Malty & Toasty',
+  AB: 'Aromatic & Bitter', TF: 'Tart & Funky', FB: 'Fruit Beers', NA: 'Non-Alcoholic' };
+const FAMILY_NAMES = new Set(Object.values(STYLE_CODES));
+
 export function flavorFamily(item) {
-  if (item?.category) return item.category;
-  if (/cider/i.test(item?.style || '')) return 'Cider';
-  if (/seltzer/i.test(item?.style || '')) return 'Seltzer';
+  const code = String(item?.style || '').trim().toUpperCase();
+  if (STYLE_CODES[code]) return STYLE_CODES[code];
+  if (/cider/i.test(code)) return 'Cider';
+  if (/seltzer/i.test(code)) return 'Seltzer';
+  const cat = String(item?.category || '').replace(/\band\b/gi, '&').replace(/\s+/g, ' ').trim()
+    .replace(/(^|\s)(\w)/g, (m, sp, c) => sp + c.toUpperCase()).replace(/ & (\w)/g, (m, c) => ` & ${c.toUpperCase()}`);
+  if (FAMILY_NAMES.has(cat)) return cat;
+  if (/cider|seltzer/i.test(item?.section || '')) return /seltzer/i.test(item?.name || '') ? 'Seltzer' : 'Cider';
   const text = ` ${plain(item?.brewery)} ${plain(item?.name)} `;
   for (const [fam, re] of FAMILY_WORDS) if (re.test(text)) return fam;
   return '';
@@ -252,3 +263,9 @@ function pickReason(pick, targets, prof) {
 }
 
 export const normalizeName = normalize;
+
+/** Non-alcoholic items aren't part of the club or the picker, so the app leaves them out. */
+export function isNonAlcoholic(item) {
+  return /non-?alcoholic/i.test(item?.section || '') || String(item?.style || '').toUpperCase() === 'NA'
+    || (item?.abv !== '' && item?.abv != null && parseFloat(item.abv) === 0) || /\bNA\b/.test(item?.name || '');
+}
