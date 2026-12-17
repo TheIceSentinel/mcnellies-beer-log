@@ -550,3 +550,33 @@ function apiError_(code, message) { const e = new Error(message); e.code = code;
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
+
+/** Run once from the editor before publishing v4. Never replace existing values. */
+function migrateCentennial() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const ss = SpreadsheetApp.getActive();
+    if (ss.getName() !== 'McNellies Challenge') throw Error('Unexpected workbook');
+    const menu = readMenu_();
+    if (!menu.length) throw Error('Empty menu');
+    const sheets = DRINKERS.map(function (name) {
+      const sh = ss.getSheetByName(name);
+      const cols = sh.getRange(1, 4, sh.getLastRow(), 3).getValues();
+      if (cols[0][0] !== RATING_HEADER) throw Error('Unexpected Rating column');
+      [POUR_HEADER, ABV_HEADER].forEach(function (header,i) {
+        if (cols[0][i+1] === header) return;
+        if (cols.some(function(row){return row[i+1] !== '';} ) ||
+            sh.getRange(1,i+5,sh.getLastRow(),1).getFormulas().some(function(row){return !!row[0];}))
+          throw Error('Occupied column in '+name);
+      });
+      return sh;
+    });
+    const snapshot = function(){return JSON.stringify(DRINKERS.map(function(name){return readHistory_(ss,name);}));};
+    const before = snapshot();
+    sheets.forEach(ensureExtraColumns_);
+    SpreadsheetApp.flush();
+    if (before !== snapshot()) throw Error('Unexpected history difference');
+    console.log('Verified v4. Rows '+JSON.parse(before).map(function(h){return h.length;}).join('/')+', menu '+menu.length);
+  } finally { lock.releaseLock(); }
+}
