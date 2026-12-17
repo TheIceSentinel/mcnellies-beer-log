@@ -16,14 +16,16 @@
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#" data-action="go" data-val="log">
+  <a class="brand" href="#" data-action="go" data-val="home">
     <img class="mark" src="icons/mark.svg" alt="" width="34" height="34">
     <span class="brand-text"><span class="brand-name">McNellie's</span><span class="brand-sub">Centennial Club · alpha</span></span>
   </a>
   <nav id="nav" class="nav" aria-label="Main" hidden>
+    <a href="#" data-action="go" data-val="home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11L12 3l9 8v10H3z"/></svg>Home</a>
+    <a href="#" data-action="go" data-val="nottried"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10l-1 18H8z"/><path d="M7.5 8h9"/></svg>Menu</a>
     <a href="#" data-action="go" data-val="log"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Log</a>
-    <a href="#" data-action="go" data-val="nottried"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10l-1 18H8z"/><path d="M7.5 8h9"/></svg>Not tried</a>
     <a href="#" data-action="go" data-val="history"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>History</a>
+    <a href="#" data-action="go" data-val="more"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>More</a>
   </nav>
   <button type="button" id="status" class="status" data-action="sync" title="Sync now"><span class="dot"></span><span id="status-text">Loading</span></button>
 </header>

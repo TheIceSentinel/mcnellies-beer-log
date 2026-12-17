@@ -36,7 +36,7 @@ svg { stroke: currentColor; fill: none; stroke-width: 2; }
 .status.warn .dot { background: var(--bad); }
 
 /* bottom nav (phone) */
-.nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+.nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
   background: var(--deep); border-top: 1px solid var(--line); padding: 6px 8px calc(8px + env(safe-area-inset-bottom)); }
 .nav a { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0; min-height: 48px; color: var(--muted); text-decoration: none; font-size: 12px; font-weight: 500; }
 .nav a svg { width: 22px; height: 22px; }
@@ -197,3 +197,13 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .fpanel summary { cursor: pointer; font-weight: 600; padding: 4px 0 8px; list-style-position: inside; }
 .fcount { background: var(--brass); color: var(--bg); border-radius: 999px; padding: 0 7px; font-size: 12px; margin-left: 6px; }
 .fpanel .primary { margin-top: 8px; }
+
+.members { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
+.member { background:var(--surface); border:1px solid var(--line); border-radius:16px; padding:clamp(12px,3vw,24px); overflow-wrap:anywhere }
+.member h3 { color:var(--brass-hi); font: bold 1.2rem var(--serif); margin:0 0 12px }
+.member strong { display:block; font: bold 2rem var(--serif) }
+.member p { margin:8px 0 16px }
+.nav a[data-val="log"] { background:var(--brass-hi); color:var(--deep); border-radius:14px; font-weight:700 }
+.chip,.linkish,.secondary,.failed-row button { min-height:44px }
+:focus-visible { outline:3px solid var(--brass-hi); outline-offset:3px }
+@media(max-width:480px){input,select{font-size:16px}.nav a{min-width:0}.members{gap:8px}}

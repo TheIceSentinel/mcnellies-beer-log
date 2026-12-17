@@ -134,9 +134,9 @@ function logEntries_(entries, user) {
       if (seen.has(en.id)) { results.push({ id: en.id, status: 'duplicate' }); return; }
       const day = Utilities.parseDate(en.date, tz, 'yyyy-MM-dd'); // midnight in the sheet's zone
       const targets = en.who === 'Both' ? DRINKERS : [en.who];
+      targets.forEach(function (d) { ensureExtraColumns_(ss.getSheetByName(d)); });
       const rows = targets.map(function (d) {
         const sh = ss.getSheetByName(d);
-        ensureExtraColumns_(sh);
         const r = sh.getLastRow() + 1;
         sh.getRange(r, 1, 1, 6).setValues([[day, safeText_(en.brewery), safeText_(en.name), ratingWord_(en.ratings[d]), en.pour, en.abv]]);
         sh.getRange(r, 1).setNumberFormat('M/d/yyyy');
@@ -209,6 +209,7 @@ function changeRows_(changes, user, mode) {
     if (!Number.isInteger(row) || row < 2) throw apiError_('bad_request', 'Bad row');
     const ex = c.expect || {};
     const expect = { date: String(ex.date || ''), brewery: String(ex.brewery || '').trim(), name: String(ex.name || '').trim() };
+    ['pour','abv'].forEach(function(k){if(ex[k] !== undefined) expect[k]=ex[k];});
     let set = null;
     if (mode === 'edit') {
       const v = validateEntry_({ id: 'edit-check', who: c.drinker, date: c.set && c.set.date, brewery: c.set && c.set.brewery, name: c.set && c.set.name });
@@ -233,9 +234,11 @@ function changeRows_(changes, user, mode) {
       const v = sh.getRange(c.row, 1, 1, 6).getValues()[0];
       const cur = { date: isoDate_(v[0], tz), brewery: stripQuote_(v[1]), name: stripQuote_(v[2]), rating: String(v[3] == null ? '' : v[3]),
         pour: v[4] === '' ? '' : v[4], abv: v[5] === '' ? '' : v[5] };
-      if (cur.date !== c.expect.date || cur.brewery !== c.expect.brewery || cur.name !== c.expect.name) {
+      if (['pour','abv'].some(function(k){return c.expect[k] !== undefined && c.expect[k] !== cur[k];}) ||
+          cur.date !== c.expect.date || cur.brewery !== c.expect.brewery || cur.name !== c.expect.name) {
         throw apiError_('conflict', c.drinker + "'s row " + c.row + ' changed in the sheet. Refresh and try again');
       }
+      if (mode === 'edit' && (c.set.pour !== undefined || c.set.abv !== undefined)) ensureExtraColumns_(sh);
       c.cur = cur;
       c.sheet = sh;
     });
@@ -307,7 +310,7 @@ function readAliases_(ss) {
 /** Reads the menu by header name, so column order in the menu sheet doesn't matter. */
 function readMenu_() {
   const cache = CacheService.getScriptCache();
-  const cached = cache.get('menu_v2');
+  const cached = cache.get('menu_v3');
   if (cached) return JSON.parse(cached);
 
   const id = prop_('MENU_SPREADSHEET_ID', true);
@@ -322,6 +325,7 @@ function readMenu_() {
     listing: col('menu listing'), style: col('style code'), abv: col('abv (%)'), volume: col('volume (oz)'),
     origin: col('origin code'), price: col('price ($)'), isNew: col('new addition'), notes: col('notes')
   };
+  if (c.section < 0 || c.style < 0) throw apiError_('config','Missing Section or Style Code in the menu');
   if (c.brewery < 0 || c.name < 0) throw apiError_('config', 'Menu tab needs "Brewery" and "Beer Name" columns');
   const get = function (row, i) { return i < 0 ? '' : String(row[i] || '').trim(); };
 
@@ -337,7 +341,7 @@ function readMenu_() {
         isNew: /^(yes|true)$/i.test(get(r, c.isNew)), notes: get(r, c.notes)
       };
     });
-  try { cache.put('menu_v2', JSON.stringify(menu), 600); } catch (e) { /* over the 100 KB cache limit: skip caching */ }
+  try { cache.put('menu_v3', JSON.stringify(menu), 600); } catch (e) { /* over the 100 KB cache limit: skip caching */ }
   return menu;
 }
 

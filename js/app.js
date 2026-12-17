@@ -9,9 +9,10 @@ import { flavorFamily, isNonAlcoholic } from './lib/extras.js';
 import { barNight, menuItemFor, parseSpecials, currentSpecials, pickForMe, heldSpecials } from './lib/extras.js';
 
 /* ---------- storage (per device; the sheet is the real record) ---------- */
+let storageError = false;
 const store = {
-  get(k, d) { try { const v = localStorage.getItem('mbl.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('mbl.' + k, JSON.stringify(v)); } catch { /* storage blocked */ } }
+  get(k, d) { try { const v = localStorage.getItem('mbl.' + k); return v ? JSON.parse(v) : d; } catch { storageError = true; return d; } },
+  set(k, v) { try { localStorage.setItem('mbl.' + k, JSON.stringify(v)); return true; } catch { storageError = true; return false; } }
 };
 
 const api = new SheetsAdapter({ endpoint: CONFIG.endpoint, getIdToken });
@@ -20,13 +21,18 @@ const SESSION_CAP = 3; // McNellie's counts three beers a session toward the clu
 
 const cachedData = store.get('data', null);
 if (cachedData?.menu) cachedData.menu = cachedData.menu.filter(m => !isNonAlcoholic(m));
+const legacy = Object.fromEntries(['outbox','extras','failed'].map(k => [k,store.get(k,[])]));
+const queue = store.get('queueV18', structuredClone(legacy));
+let queueVersion = JSON.stringify(queue);
+if (!store.get('backupV17', null) && Object.values(legacy).some(v => v.length))
+  store.set('backupV17', legacy);
 const state = {
   data: cachedData,                    // last bootstrap from the backend
-  outbox: store.get('outbox', []),     // logged here, not yet confirmed by the sheet
-  failed: store.get('failed', []),     // refused by the backend; kept so nothing is lost silently
-  extras: store.get('extras', []),     // pour/ABV the sheet couldn't hold yet (backend before v4); written back later
+  outbox: queue.outbox,     // logged here, not yet confirmed by the sheet
+  failed: queue.failed,     // refused by the backend; kept so nothing is lost silently
+  extras: queue.extras,     // pour/ABV the sheet couldn't hold yet (backend before v4); written back later
   lastSync: store.get('lastSync', 0),
-  view: store.get('view', 'log'),
+  view: store.get('view', 'home'), manualName: '', manualBrewery: '', second: '',
   who: store.get('who', null),
   q: '', selectedKey: null, date: barNight(), manual: false, pick: null, picked: [],
   edit: null, editConfirm: false, editBusy: false, rate: {}, pour: null, abv: '', day: null,
@@ -57,10 +63,12 @@ function ago(ts) {
   return fmtDate(new Date(ts).toISOString().slice(0, 10));
 }
 function persist() {
-  store.set('outbox', state.outbox);
-  store.set('extras', state.extras);
-  store.set('failed', state.failed);
   memo.key = null;
+  const next = { outbox:state.outbox, extras:state.extras, failed:state.failed };
+  if (JSON.stringify(store.get('queueV18',legacy)) !== queueVersion) storageError=true;
+  if (storageError || !store.set('queueV18', next)) return false;
+  queueVersion=JSON.stringify(next);
+  return true;
 }
 const drinkers = () => state.data?.drinkers ?? ['James', 'Rachel'];
 const targetsOf = (who) => who === 'Both' ? drinkers() : [who];
@@ -78,7 +86,7 @@ function derived() {
   for (const dr of d.drinkers) {
     const pending = state.outbox.filter(e => targetsOf(e.who).includes(dr))
       .map(e => ({ date: e.date, brewery: e.brewery, name: e.name, rating: e.ratings?.[dr] ?? '', pour: e.pour ?? '', abv: e.abv ?? '', pending: true, id: e.id }));
-    const held = state.extras.filter(x => targetsOf(x.who).includes(dr));
+    const held = state.extras.filter(x => targetsOf(x.who).includes(dr) && d.history[dr].filter(h=>sameBeer(h,x)).length===1);
     const synced = held.length ? d.history[dr].map(h => {
       const x = held.find(e => sameBeer(h, e));
       return x ? { ...h, pour: h.pour === '' || h.pour == null ? x.pour : h.pour, abv: h.abv === '' || h.abv == null ? x.abv : h.abv, held: true } : h;
@@ -113,11 +121,14 @@ function derived() {
 /* ---------- status bar ---------- */
 function statusText() {
   const waiting = state.outbox.length;
+  if (storageError) return {cls:'warn',text:'Storage unavailable'};
+  if (state.failed.length) return {cls:'warn',text:state.failed.length+' need review'};
   if (state.syncing) return { cls: 'busy', text: 'Syncing…' };
   if (!navigator.onLine) return { cls: 'warn', text: waiting ? `Offline · ${waiting} waiting` : 'Offline' };
   if (!tokenFresh()) return { cls: 'warn', text: waiting ? `Sign in to sync ${waiting}` : 'Sign in to sync' };
   if (state.error) return { cls: 'warn', text: state.error };
   if (waiting) return { cls: 'busy', text: `${waiting} waiting` };
+  if (state.extras.length) return {cls:'warn',text:'Pour details pending'};
   return { cls: 'ok', text: `Synced ${ago(state.lastSync)}` };
 }
 
@@ -129,22 +140,27 @@ function scheduleSync(ms = 0, full = true) {
 }
 
 async function sync({ full = true } = {}) {
-  if (state.syncing) return;
+  if (storageError) return render();
+  if (JSON.stringify(store.get('queueV18',legacy)) !== queueVersion) {storageError=true;return render();}
+  if (state.syncing) return scheduleSync(1500, true);
+  if (state.undo && Date.now() >= state.undo.until) state.undo = null;
   if (!navigator.onLine) { render(); return; }
   if (!tokenFresh()) { promptSilently(); render(); return; }
   state.syncing = true; state.error = null; render();
   try {
-    const ready = state.outbox.filter(e => !state.undo || e.id !== state.undo.id);
+    const ready = state.outbox.filter(e => !state.undo || !state.undo.ids.includes(e.id));
     for (const entry of ready) {
       try {
         const res = await api.logEntries([entry]);   // 'saved' or 'duplicate' both mean it's in the sheet
+        if (!res?.results?.some(x => x.id === entry.id && ['saved','duplicate'].includes(x.status)))
+          throw new Error('Save unconfirmed. Retry sync.');
         if (res?.results?.some(x => x.rows?.some(r => r.warning))) toast(`${entry.name} saved, but its date didn’t stick. Check the sheet.`);
         // an older backend drops pour and ABV: keep them on this phone until it can take them
         if ((state.data?.version ?? 0) < 4 && (entry.pour !== '' && entry.pour != null || entry.abv !== '' && entry.abv != null)) {
           state.extras.push({ id: entry.id, who: entry.who, date: entry.date, brewery: entry.brewery, name: entry.name, pour: entry.pour ?? '', abv: entry.abv ?? '' });
         }
         state.outbox = state.outbox.filter(e => e.id !== entry.id);
-        persist();
+        if (!persist()) return;
       } catch (err) {
         if (err.code === 'bad_request') {
           state.outbox = state.outbox.filter(e => e.id !== entry.id);
@@ -153,7 +169,7 @@ async function sync({ full = true } = {}) {
         } else throw err;
       }
     }
-    if (full) {
+    if (full || ready.length) {
       const d = await api.load();
       state.data = { drinkers: d.drinkers, history: d.history, menu: d.menu.filter(m => !isNonAlcoholic(m)), aliases: d.aliases, user: d.user, version: d.version ?? 0 };
       state.lastSync = Date.now();
@@ -161,16 +177,17 @@ async function sync({ full = true } = {}) {
       store.set('lastSync', state.lastSync);
       if (!state.who) { state.who = d.user.drinker; store.set('who', state.who); }
       memo.key = null;
-      if (state.data.version >= 4 && state.extras.length) await backfillExtras();
+      if (!storageError && state.data.version >= 4 && state.extras.length) await backfillExtras();
     }
   } catch (err) {
     state.error = err.code === 'network' ? 'Can’t reach the sheet, will retry'
       : err.code === 'unauthenticated' ? null
       : err.code === 'forbidden' ? 'This Google account isn’t allowed'
       : (err.message || 'Sync failed');
-    if (err.code === 'network') scheduleSync(30000, full);
+    if (err.retryable || err.code === 'network') scheduleSync(30000, full);
   } finally {
     state.syncing = false;
+    if (!storageError && state.undo) scheduleSync(Math.max(200,state.undo.until-Date.now()+100));
     render();
   }
 }
@@ -179,28 +196,35 @@ async function sync({ full = true } = {}) {
 const sameBeer = (h, x) => h.date === x.date && normalize(h.brewery) === normalize(x.brewery) && normalize(h.name) === normalize(x.name);
 
 /** The sheet row for a held entry, per drinker, that still has no pour or ABV. */
-function extraTargets(x) {
-  return targetsOf(x.who).map(dr => ({ dr, row: (state.data.history[dr] || []).find(h => sameBeer(h, x)) })).filter(t => t.row);
-}
-
-/** Once the backend can store them (v4), write held pours/ABVs into the sheet and forget them here. */
 async function backfillExtras() {
   for (const x of [...state.extras]) {
-    const rows = extraTargets(x).filter(t => (x.pour !== '' && t.row.pour === '') || (x.abv !== '' && t.row.abv === ''));
-    try {
-      if (rows.length) {
-        await api.editEntries(rows.map(t => ({ drinker: t.dr, row: t.row.row,
-          expect: { date: t.row.date, brewery: t.row.brewery, name: t.row.name },
-          set: { date: t.row.date, brewery: t.row.brewery, name: t.row.name,
-            ...(x.pour !== '' && t.row.pour === '' ? { pour: x.pour } : {}), ...(x.abv !== '' && t.row.abv === '' ? { abv: x.abv } : {}) } })));
-        for (const t of rows) { if (x.pour !== '') t.row.pour = x.pour; if (x.abv !== '') t.row.abv = x.abv; }
+    const unresolved = [];
+    for (const dr of targetsOf(x.who)) {
+      const matches = state.data.history[dr].filter(h => sameBeer(h,x));
+      if (matches.length !== 1 || state.extras.some(y => y !== x && targetsOf(y.who).includes(dr) && sameBeer(y,x))) {
+        unresolved.push(dr);
+        continue;
       }
-      if (extraTargets(x).length) state.extras = state.extras.filter(e => e.id !== x.id); // in the sheet now (or already was)
-    } catch (err) {
-      if (err.code !== 'conflict') throw err; // conflict: row changed; keep it here, try next sync
+      const h = matches[0], patch = {};
+      for (const k of ['pour','abv']) {
+        if (x[k] == null || x[k] === '') continue;
+        if (h[k] == null || h[k] === '') patch[k] = x[k];
+        else if (+h[k] !== +x[k]) unresolved.push(dr);
+      }
+      if (unresolved.includes(dr) || !Object.keys(patch).length) continue;
+      const expect = {date:h.date, brewery:h.brewery, name:h.name};
+      try {
+        await api.editEntries([{drinker:dr,row:h.row,expect:{...expect,pour:h.pour,abv:h.abv},set:{...expect,...patch}}]);
+        Object.assign(h,patch);
+      } catch (err) {
+        if (err.code !== 'conflict') throw err;
+        unresolved.push(dr);
+      }
     }
+    if (!unresolved.length) state.extras = state.extras.filter(y => y !== x);
+    else if (new Set(unresolved).size === 1) x.who = unresolved[0];
+    if (!store.set('data',state.data) || !persist()) break;
   }
-  persist();
 }
 
 /* ---------- actions ---------- */
@@ -230,21 +254,33 @@ function logSelected() {
   }
   const ratings = Object.fromEntries(targetsOf(who).map(d => [d, state.rate[d] || '']));
   const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, ratings, pour, abv, createdAt: Date.now() };
-  state.outbox.push(entry);
-  persist();
-  state.undo = { id: entry.id, until: Date.now() + UNDO_MS };
+  if (!state.date || day < '2021-01-01' || day > today() || brewery.length>120 || name.length>160 || (pour !== '' && !(pour >= 1 && pour <= 40)) ||
+      (abv !== '' && !(abv >= 0 && abv <= 20)) || document.querySelector('#main input:invalid'))
+    return toast('Check name lengths, date, pour (1–40 oz) and ABV (0–20%).');
+  if (targetsOf(who).some(dr => dvNow.history[dr].some(h => sameBeer(h,entry))) &&
+      !confirm('Already logged for this date. Add another serving?')) return;
+  const entries = who === 'Both' && state.second !== ''
+    ? drinkers().map((dr,i) => ({...entry,who:dr,id:newEntryId(),pour:i ? Number(state.second) : pour}))
+    : [entry];
+  const before = state.outbox;
+  state.outbox = before.concat(entries);
+  if (!persist()) { state.outbox = before; render(); return toast('Not saved. Free storage and reload.'); }
+  state.manualName = state.manualBrewery = state.second = '';
+  state.capOk = null;
+  state.undo = { ids: entries.map(e=>e.id), until: Date.now() + UNDO_MS };
   state.selectedKey = null; state.q = ''; state.manual = false; state.pick = null; state.picked = []; state.rate = {}; state.pour = null; state.abv = '';
-  toast(`Logged ${name} for ${who === 'Both' ? 'both of you' : who}`, true);
+  toast(`Queued ${name} for ${who === 'Both' ? 'both of you' : who}`, true);
   scheduleSync(UNDO_MS + 200);
   render();
 }
 
 function undoLast() {
-  if (!state.undo) return;
-  const e = state.outbox.find(x => x.id === state.undo.id);
-  state.outbox = state.outbox.filter(x => x.id !== state.undo.id);
+  if (!state.undo || Date.now() >= state.undo.until) return;
+  const before = state.outbox;
+  const e = state.outbox.find(x => state.undo.ids.includes(x.id));
+  state.outbox = state.outbox.filter(x => !state.undo.ids.includes(x.id));
   state.undo = null;
-  persist();
+  if (!persist()) {state.outbox=before; render(); return toast("Undo could not be saved");}
   hideToast();
   toast(e ? `Removed ${e.name}` : 'Already saved to the sheet');
   render();
@@ -296,7 +332,7 @@ function toast(text, withUndo = false) {
   el.innerHTML = `<span>${esc(text)}</span>${withUndo ? '<button type="button" data-action="undo">Undo</button>' : ''}`;
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { hideToast(); if (withUndo) { state.undo = null; } }, withUndo ? UNDO_MS : 3000);
+  toastTimer = setTimeout(() => { hideToast();  }, withUndo ? UNDO_MS : 3000);
 }
 function hideToast() { const el = $('#toast'); if (el) el.hidden = true; }
 
@@ -344,16 +380,16 @@ function searchResults(dv) {
   } else {
     items = d.menu.filter(m => m.isNew && targetsOf(who).some(dr => !dv.tried[dr].has(m.key))).slice(0, 8);
   }
-  if (!items.length) return `<p class="empty">${words.length ? 'Nothing on the December menu matches. <button type="button" class="linkish" data-action="manual">Enter it by hand</button>' : 'Type to search the menu.'}</p>`;
+  if (!items.length) return `<p class="empty">${words.length ? 'Nothing on the menu matches. <button type="button" class="linkish" data-action="manual">Enter it by hand</button>' : 'Type to search the menu.'}</p>`;
   const head = words.length ? '' : '<h3 class="sub">New this month, not tried yet</h3>';
   return head + items.map(m => {
     const sel = m.key === state.selectedKey;
-    const had = targetsOf(who).map(dr => dv.tried[dr].get(m.key) ? `${dr} had it ${fmtDate(dv.tried[dr].get(m.key).date)}` : '').filter(Boolean);
+    const had = targetsOf(who).map(dr => dv.tried[dr].get(m.key) ? `${dr} had it ${fmtDate(dv.tried[dr].get(m.key).date)} ${ratingEmoji(dv.tried[dr].get(m.key).rating)}` : '').filter(Boolean);
     return `<button type="button" class="pick${sel ? ' selected' : ''}" data-action="pick" data-key="${esc(m.key)}" aria-pressed="${sel}">
       <span class="pick-top"><span class="beer">${esc(m.name)}</span><span class="price">${esc(m.price)}</span></span>
       <span class="meta">${itemMeta(m)}</span>
       <span class="badges">${m.isNew ? '<span class="badge new">NEW</span>' : ''}${newnessBadge(m, dv, who)}</span>
-      ${sel && had.length ? `<span class="note">${esc(had.join(' · '))}</span>` : ''}
+      ${had.length ? `<span class="note">${esc(had.join(' · '))}</span>` : ''}
     </button>`;
   }).join('');
 }
@@ -500,14 +536,25 @@ async function saveEdit() {
   if (!set.date || !set.brewery || !set.name) return toast('Date, brewery and beer are all needed');
   const targets = editTargets();
   if (!targets.length) return toast('Pick whose entry to change');
+  if (storageError) return toast('Device storage unavailable');
+  if (targets.some(r=>r.pending && (state.syncing || !state.outbox.some(x=>x.id===r.id))))
+    return toast('Sync in progress or already saved. Reopen from History.');
   const pending = targets.filter(r => r.pending);
   const saved = targets.filter(r => !r.pending);
   if (pending.length) {
     // not in the sheet yet: change it on this phone before it syncs
     const ids = new Set(pending.map(r => r.id));
     const newRatings = Object.fromEntries(pending.map(r => [r.drinker, r.newRating]));
-    state.outbox = state.outbox.map(x => ids.has(x.id) ? { ...x, ...set, ratings: { ...(x.ratings || {}), ...newRatings }, menuKey: menuItemFor(state.data.menu, set.brewery, set.name)?.key ?? '' } : x);
-    persist();
+    const original = state.outbox;
+    state.outbox = original.flatMap(x => {
+      if (!ids.has(x.id)) return [x];
+      const changed = { ...x,...set,ratings:{...x.ratings,...newRatings},menuKey:menuItemFor(state.data.menu,set.brewery,set.name)?.key ?? '' };
+      if (x.who !== 'Both' || pending.length===2) return [changed];
+      const other = drinkers().find(d=>d!==pending[0].drinker);
+      return [{...x,who:other},{...changed,id:newEntryId(),who:pending[0].drinker}];
+    });
+    if (!persist()) { state.outbox=original; return render(); }
+    state.undo=null; scheduleSync();
   }
   if (saved.length) {
     if (!navigator.onLine) return toast('Fixing a saved entry needs a connection');
@@ -530,11 +577,14 @@ async function deleteEdit() {
   const targets = editTargets();
   if (!targets.length) return toast('Pick whose entry to delete');
   if (!state.editConfirm) { state.editConfirm = true; render(); return; }
+  if (storageError) return toast('Device storage unavailable');
+  if (targets.some(r=>r.pending && (state.syncing || !state.outbox.some(x=>x.id===r.id))))
+    return toast('Sync in progress or already saved. Reopen from History.');
   const pending = targets.filter(r => r.pending);
   const saved = targets.filter(r => !r.pending);
   if (pending.length) {
     const ids = new Set(pending.map(r => r.id));
-    // a "Both" entry still waiting: drop only the unchecked person's half
+    const original = state.outbox;
     state.outbox = state.outbox.flatMap(x => {
       if (!ids.has(x.id)) return [x];
       if (x.who === 'Both' && targets.length < drinkers().length) {
@@ -543,7 +593,7 @@ async function deleteEdit() {
       }
       return [];
     });
-    persist();
+    if (!persist()) { state.outbox=original; return render(); }
   }
   if (saved.length) {
     if (!navigator.onLine) return toast('Deleting a saved entry needs a connection');
@@ -562,7 +612,7 @@ async function runChange(mode, changes, doneText) {
     state.edit = null; state.editConfirm = false; state.view = 'history';
   } catch (err) {
     toast(err.code === 'conflict' ? 'The sheet changed since this loaded. Refreshed, try again.'
-      : err.code === 'network' ? 'Couldn’t reach the sheet. Nothing changed.'
+      : err.code === 'network' ? 'Save unconfirmed. Sync and check History before retrying.'
       : err.code === 'unauthenticated' ? 'Sign in again first. Nothing changed.'
       : (err.message || 'Nothing changed'));
     if (err.code === 'conflict') { state.edit = null; state.view = 'history'; }
@@ -630,12 +680,12 @@ function viewLog(dv) {
     ${state.manual ? `
       <section class="stack-sm">
         <span class="label">Not on the menu</span>
-        <label class="field"><span>Brewery</span><input id="m-brewery" autocomplete="off"></label>
-        <label class="field"><span>Beer</span><input id="m-name" autocomplete="off"></label>
+        <label class="field"><span>Brewery</span><input id="m-brewery" value="${esc(state.manualBrewery)}" autocomplete="off"></label>
+        <label class="field"><span>Beer</span><input id="m-name" value="${esc(state.manualName)}" autocomplete="off"></label>
         <button type="button" class="linkish" data-action="menu">Back to the menu</button>
       </section>` : `
       <section class="stack-sm">
-        <div class="label-row"><label class="label" for="q">From the December menu</label>
+        <div class="label-row"><label class="label" for="q">Search the menu</label>
           <button type="button" class="pill" data-action="pickme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l8 10h4M4 17h4l2.5-3M14 7h6M17 4l3 3-3 3M17 14l3 3-3 3"/></svg>${state.pick ? 'Pick again' : 'Pick for me'}</button></div>
         ${state.pick ? `<p class="note">Picked for ${esc(state.pick.forWho)}: ${esc(state.pick.reason)}.${state.pick.saving?.length ? ` Saving for their day: ${esc(state.pick.saving.join(', '))}.` : ''}</p>` : ''}
         <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
@@ -644,6 +694,7 @@ function viewLog(dv) {
       <section id="results" class="stack-sm" aria-label="Menu matches">${searchResults(dv)}</section>`}
     ${(state.manual || sel) ? targetsOf(who).map(d => ratingPicker(`${d}’s rating`, 'rate', d, state.rate[d] || '')).join('') : ''}
     ${(state.manual || sel) ? pourSection(state.manual ? null : sel) : ''}
+     ${who === 'Both' && (sel || state.manual) ? `<label class="field"><span>${esc(drinkers()[1])}’s pour if different (oz)</span><input id="second" type="number" min="1" max="40" step="0.1" placeholder="Same as ${esc(drinkers()[0])}" value="${esc(state.second)}"></label>` : ''}
     <label class="date-row"><span>Date</span><input id="date" type="date" value="${esc(state.date)}" max="${today()}"></label>
   </div>
   <div class="cta"><button type="button" class="primary" data-action="log" ${state.manual || sel ? '' : 'disabled'}>${esc(label)}${who === 'Both' ? ' for both' : ` for ${esc(who)}`}</button></div>`;
@@ -654,7 +705,7 @@ function notTriedRows(dv) {
   const w = state.ntWho;
   const has = (dr, m) => dv.tried[dr].has(m.key);
   const [a, b] = drinkers();
-  const keep = (m) => w === 'Both' ? !has(a, m) && !has(b, m)
+  const keep = (m) => w === 'All' ? true : w === 'Both' ? !has(a, m) && !has(b, m)
     : w === 'Either' ? !has(a, m) || !has(b, m)
     : !has(w, m);
   let items = applyFilters(d.menu.filter(keep), menuFacets(menuCtx()), state.mf);
@@ -705,7 +756,7 @@ function menuCtx() {
 function menuNotTriedBase(dv) {
   const w = state.ntWho, [a, b] = drinkers();
   const has = (dr, m) => dv.tried[dr].has(m.key);
-  return state.data.menu.filter(m => w === 'Both' ? !has(a, m) && !has(b, m) : w === 'Either' ? !has(a, m) || !has(b, m) : !has(w, m));
+  return state.data.menu.filter(m => w === 'All' ? true : w === 'Both' ? !has(a, m) && !has(b, m) : w === 'Either' ? !has(a, m) || !has(b, m) : !has(w, m));
 }
 const itemCache = new WeakMap();
 function withItems(rows) {
@@ -757,9 +808,9 @@ function viewNotTried(dv) {
   cleanSavedFilters(dv);
   const reviewN = dv.review.length;
   return `<div class="pad stack">
-    <div class="title-row"><h2>Not tried yet</h2><span class="kicker">December menu</span></div>
+    <div class="title-row"><h2>Beer menu</h2><span class="kicker">Current selection</span></div>
     ${reviewN ? `<button type="button" class="notice" data-action="go" data-val="review">${reviewN} name${reviewN > 1 ? 's' : ''} from your history need${reviewN > 1 ? '' : 's'} a quick check →</button>` : ''}
-    <section class="stack-sm"><span class="label">New to</span>${whoToggle('ntWho', state.ntWho, ['Both', 'Either', ...drinkers()])}</section>
+    <section class="stack-sm"><span class="label">Show all or new to</span>${whoToggle('ntWho', state.ntWho, ['All', 'Both', 'Either', ...drinkers()])}</section>
     ${filterBar('m', menuNotTriedBase(dv), menuFacets(menuCtx()), state.mf)}
     <div id="nt-list">${notTriedRows(dv)}</div>
   </div>`;
@@ -772,7 +823,9 @@ function historyRows(dv) {
   const hFacets = historyFacets();
   for (const dr of want) {
     for (const h of applyFilters(withItems(dv.history[dr]), hFacets, state.hf)) {
-      const k = `${h.date}|${normalize(h.brewery)}|${normalize(h.name)}`;
+      const base = JSON.stringify([h.date, normalize(h.brewery), normalize(h.name), h.pour ?? '',h.abv ?? '', h.pending ? h.id : 'saved']);
+      let k=base, occurrence=0;
+      while (byKey.get(k)?.who.includes(dr)) k=base+'#'+(++occurrence);
       const ref = { drinker: dr, row: h.row, date: h.date, brewery: h.brewery, name: h.name, rating: h.rating || '', pour: h.pour ?? '', abv: h.abv ?? '', pending: !!h.pending, id: h.id };
       if (!byKey.has(k)) byKey.set(k, { ...h, who: [dr], refs: [ref], order: h.row ?? 1e9 });
       else { byKey.get(k).who.push(dr); byKey.get(k).refs.push(ref); }
@@ -793,7 +846,7 @@ function historyRows(dv) {
     const both = r.who.length > 1;
     html += `<li><button type="button" class="row row-btn" data-action="edit-open" data-val="${ri}" aria-label="Fix or delete ${esc(r.brewery)} ${esc(r.name)}">
       <span class="avatar ${both ? 'both' : r.who[0] === drinkers()[0] ? 'a' : 'b'}" aria-label="${esc(r.who.join(' and '))}">${both ? 'J+R' : initial(r.who[0])}</span>
-      <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${esc(r.brewery)}</span></div>
+      <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${esc(r.brewery)}${r.pour ? ' · '+esc(r.pour)+' oz' : ''}${r.abv !== '' && r.abv != null ? ' · '+esc(r.abv)+'%' : ''}${r.held ? ' · Details pending' : ''}</span></div>
       ${ratingsCell(r.refs)}
       ${r.pending ? '<span class="badge warn">Waiting to sync</span>' : '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>'}
     </button></li>`;
@@ -808,7 +861,7 @@ function viewHistory(dv) {
   const failed = state.failed.length ? `<div class="notice bad">
       <strong>${state.failed.length} entr${state.failed.length > 1 ? 'ies' : 'y'} the sheet refused</strong>
       ${state.failed.map((f, i) => `<div class="failed-row">${esc(f.date)} · ${esc(f.brewery)} ${esc(f.name)} (${esc(f.who)}): ${esc(f.reason)}
-        <button type="button" class="linkish" data-action="dismiss-failed" data-val="${i}">Dismiss</button></div>`).join('')}
+        <button type="button" class="linkish" data-action="fix-failed" data-val="${i}">Edit</button> <button class="linkish" data-action="retry-failed" data-val="${i}">Retry</button> <button class="linkish" data-action="dismiss-failed" data-val="${i}">Discard</button></div>`).join('')}
     </div>` : '';
   return `<div class="pad stack">
     <div class="title-row"><h2>History</h2><span class="kicker">Since May 2021</span></div>
@@ -881,6 +934,41 @@ function viewSignIn() {
 }
 
 /* ---------- render ---------- */
+function home(dv) {
+  const cards = drinkers().map(dr => {
+    const fresh = state.data.menu.filter(m=>!dv.tried[dr].has(m.key)).length;
+    const likes = new Map();
+    for (const h of withItems(dv.history[dr])) {
+      if (!h.item || !['love','like'].includes(h.rating)) continue;
+      const style = flavorFamily(h.item);
+      if (style) likes.set(style,(likes.get(style)||0)+1);
+    }
+    const favorite = [...likes].sort((a,b)=>b[1]-a[1])[0]?.[0];
+    return `<article class="member"><h3>${esc(dr)}</h3><strong>${dv.counts[dr]}</strong> unique beers
+      <p>${fresh} new to you</p><span class="meta">Most liked style</span><p>${esc(favorite || 'No rated matches yet')}</p>
+      <button class="linkish" data-action="fresh" data-val="${esc(dr)}">Browse beers →</button></article>`;
+  }).join('');
+  return `<div class="pad stack"><span class="label">Centennial Club</span><h2>Your progress</h2>
+    ${tierStrip(dv)}<div class="members">${cards}</div>
+    <button class="primary" data-action="go" data-val="log">＋ Log a beer</button>
+    <button class="secondary" data-action="open-day">Tonight’s visit</button>
+    ${state.failed.length || state.extras.length || state.outbox.length ? '<button class="notice" data-action="go" data-val="more">Review pending saves →</button>' : ''}
+    ${specialsBlock(dv)}</div>`;
+}
+function moreView(dv) {
+  return `<div class="pad stack"><h2>Sync &amp; review</h2>
+    <p role="status">${esc(statusText().text)} · Backend v${Number(state.data.version)||'?'}</p>
+    <section class="member stack-sm"><h3>On this device</h3>
+    <p>${state.outbox.length} waiting · ${state.failed.length} refused · ${state.extras.length} pending details</p>
+    ${state.extras.map(x=>`<p class="note">${esc(x.who)} · ${esc(x.date)} · ${esc(x.name)} · ${esc(x.pour || '—')} oz · ${esc(x.abv ?? '—')}%</p>`).join('')}
+    ${state.extras.length ? '<p>Details remain here until a unique, matching row can be verified on backend v4.</p>' : ''}
+    <button class="primary" data-action="sync">Sync now</button>
+    <button class="secondary" data-action="go" data-val="history">History &amp; failed saves</button>
+    <button class="secondary" data-action="export">Download device backup</button></section>
+    <button class="secondary" data-action="go" data-val="review">Check names (${dv.review.length})</button>
+    <button class="secondary" data-action="go" data-val="repeats">Review repeats</button></div>`;
+}
+
 function render() {
   const st = statusText();
   $('#status').className = `status ${st.cls}`;
@@ -898,11 +986,12 @@ function render() {
   }
   $('#nav').hidden = false;
   const dv = derived();
-  const view = ['log', 'nottried', 'history', 'review', 'repeats', 'tonight', 'edit'].includes(state.view) ? state.view : 'log';
+  const view = ['home','more','log', 'nottried', 'history', 'review', 'repeats', 'tonight', 'edit'].includes(state.view) ? state.view : 'log';
   if (view === 'edit' && !state.edit) { state.view = 'history'; return render(); }
   document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' || view === 'edit' ? 'history' : view === 'tonight' ? 'log' : view) ? 'page' : 'false'));
   const active = document.activeElement?.id;
-  main.innerHTML = view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewDay(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
+  main.innerHTML = view === 'home' ? home(dv) : view === 'more' ? moreView(dv) : view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewDay(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
+  if (storageError) main.insertAdjacentHTML('afterbegin','<div class="notice bad" role="alert">Storage unavailable or changed in another tab. New logs are blocked. Keep this tab open and export your queue from More.</div>');
   if (active === 'q' || active === 'hq') { const el = $('#' + active); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
 }
 
@@ -912,6 +1001,14 @@ document.addEventListener('click', (ev) => {
   if (!btn) return;
   const { action, key, val } = btn.dataset;
   switch (action) {
+    case 'export': {
+      const link=document.createElement('a');
+      const snapshot={outbox:state.outbox,extras:state.extras,failed:state.failed,original:store.get('backupV17',null)};
+      link.href=URL.createObjectURL(new Blob([JSON.stringify(snapshot)],{type:'application/json'}));
+      link.download='centennial-device-'+today()+'.json'; link.click();
+      setTimeout(()=>URL.revokeObjectURL(link.href),30000); break;
+    }
+    case 'fresh': state.ntWho=val; state.mf={}; state.view='nottried'; window.scrollTo(0,0); render(); break;
     case 'set':
       state[key] = val;
       if (key === 'who') { store.set('who', val); }
@@ -928,13 +1025,15 @@ document.addEventListener('click', (ev) => {
     case 'pour': { const oz = Number(val); state.pour = state.pour === oz ? null : oz; render(); break; }
     case 'open-day': state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
     case 'pick':
+      state.rate={}; state.second='';
       state.selectedKey = state.selectedKey === key ? null : key; state.pour = null; state.abv = ''; render(); break;
     case 'quicklog':
+      state.rate={}; state.pour=null; state.second=state.abv='';
       state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
       state.view = 'log'; store.set('view', 'log'); state.manual = false; window.scrollTo(0, 0); render(); break;
     case 'log': logSelected(); break;
     case 'undo': undoLast(); break;
-    case 'manual': state.manual = true; state.selectedKey = null; render(); $('#m-brewery')?.focus(); break;
+    case 'manual': state.rate={}; state.second=state.abv=''; state.pour=null; state.manual = true; state.selectedKey = null; render(); $('#m-brewery')?.focus(); break;
     case 'menu': state.manual = false; render(); break;
     case 'more': state.histLimit += 200; render(); break;
     case 'alias': decideAlias(Number(val), btn.dataset.verdict); break;
@@ -953,7 +1052,25 @@ document.addEventListener('click', (ev) => {
     case 'edit-save': saveEdit(); break;
     case 'edit-delete': deleteEdit(); break;
     case 'edit-cancel': state.edit = null; state.editConfirm = false; state.view = 'history'; render(); break;
-    case 'dismiss-failed': state.failed.splice(Number(val), 1); persist(); render(); break;
+    case 'fix-failed': {
+      const f = state.failed[Number(val)];
+      const brewery = prompt('Brewery', f.brewery)?.trim();
+      if (!brewery) break;
+      const name = prompt('Beer', f.name)?.trim();
+      if (!name) break;
+      const date = prompt('Date (YYYY-MM-DD)',f.date);
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date>today()) return toast('Check the date');
+      Object.assign(f,{brewery,name,date,menuKey:''}); persist(); render(); break;
+    }
+    case 'retry-failed':
+    case 'dismiss-failed': {
+      if (action==='dismiss-failed' && !confirm('Discard this unsaved entry?')) break;
+      const [f]=state.failed.splice(Number(val),1);
+      if (action==='retry-failed') state.outbox.push(f);
+      if (!persist()) { if(action==='retry-failed') state.outbox.pop(); state.failed.splice(Number(val),0,f); }
+      else scheduleSync();
+      render(); break;
+    }
     case 'sync': scheduleSync(0); break;
     case 'signout': signOut(); render(); break;
   }
@@ -966,7 +1083,10 @@ document.addEventListener('change', (ev) => {
 
 document.addEventListener('input', (ev) => {
   const t = ev.target;
-  if (t.id === 'q') { state.q = t.value; state.selectedKey = null; const dv = derived(); $('#results').innerHTML = searchResults(dv); const b = $('.cta .primary'); if (b) { b.disabled = true; b.textContent = `Pick a beer${(state.who || 'Both') === 'Both' ? ' for both' : ` for ${state.who}`}`; } }
+  if (t.id === 'm-name') state.manualName = t.value;
+  if (t.id === 'm-brewery') state.manualBrewery = t.value;
+  if (t.id === 'second') state.second = t.value;
+  if (t.id === 'q') { state.second=state.abv=''; state.rate={}; state.pour=null; state.q = t.value; state.selectedKey = null; const dv = derived(); $('#results').innerHTML = searchResults(dv); const b = $('.cta .primary'); if (b) { b.disabled = true; b.textContent = `Pick a beer${(state.who || 'Both') === 'Both' ? ' for both' : ` for ${state.who}`}`; } }
   if (t.id === 'hq') { state.histQ = t.value; $('#hist-list').innerHTML = historyRows(derived()); }
   if (t.id === 'date') { state.date = t.value || barNight(); }
   if (t.id === 'pour-oz') { const n = parseFloat(t.value); state.pour = Number.isFinite(n) && n > 0 ? n : null; }
@@ -991,7 +1111,7 @@ if ('serviceWorker' in navigator) {
   const hadController = !!navigator.serviceWorker.controller;
   let reloaded = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (hadController && !reloaded) { reloaded = true; location.reload(); }
+    if (hadController && !reloaded && !state.manual && !state.edit && !state.selectedKey && !storageError) { reloaded = true; location.reload(); }
   });
   navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
     .then(reg => document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); }))
