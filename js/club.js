@@ -1,17 +1,23 @@
+import {world} from './lib/world.js';
 import {menuKey,normalize,distinctBeerCount} from './lib/challenge.js';
 import {flavorFamily,isNonAlcoholic} from './lib/extras.js';
 import {origin} from './lib/filters.js';
 import {ratingLabel} from './lib/ratings.js';
-let state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate;
+let openEdit,state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate;
 let page='',busy=false,preview=null,who='',draft={},selected='',returnPage='';
 const pages={},actions={},hooks=[],links=[],homeLinks=[];
 const data=()=>state.data, members=()=>data().drinkers, user=()=>data().user?.drinker||members()[0];
 const db=()=>data().club||{}, menus=()=>db().menus||{}, months=()=>Object.keys(menus()).sort();
 const key=m=>menuKey(m.brewery,m.name);
+let aliasSource,aliasMap;
 function id(m){
+  if(aliasSource!==data().aliases){
+    aliasSource=data().aliases;
+    aliasMap=new Map(aliasSource.filter(a=>a.verdict==='same').map(a=>[menuKey(a.historyBrewery,a.historyName),a]));
+  }
   let k=key(m);
   for(let i=0;i<5;i++){
-    const a=data().aliases.find(x=>x.verdict==='same'&&menuKey(x.historyBrewery,x.historyName)===k);
+    const a=aliasMap.get(k);
     if(!a)break;
     k=a.menuKey;
   }
@@ -66,7 +72,7 @@ function parseMenu(text){
   const seen=new Set();
   return rows.map((r,i)=>{
     const m={};heads.forEach((h,j)=>{if(Object.hasOwn(cols,h))m[cols[h]]=r[j]||'';});
-    if(r.length!==heads.length||!m.name||!m.section|| (m.price&&price(m.price)==null)||
+    if(r.length!==heads.length||!m.name||!m.brewery||!m.section|| (m.price&&price(m.price)==null)||
        (m.abv&&!/^\d+(\.\d+)?%?$/.test(m.abv))||parseFloat(m.abv)>100||
        (m.volumeOz&&!(Number(m.volumeOz)>0)))throw Error('Review row '+(i+2)+' for missing fields or invalid numbers.');
     m.isNew=/^(true|yes)$/i.test(m.isNew);m.key=key(m);
@@ -118,7 +124,7 @@ pages.manage=()=>{
 pages.backups=()=>section('Recovery points',note('A full copy is made on the first sync after changes each day and before menu activation. Only the workbook owner can open private Drive copies.')+
   (db().warning?note(db().warning):'')+btn('Create workbook backup','backup')+
   (db().backups||[]).map(([date,why,file])=>`<a target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(file)}/edit">${esc(String(date).includes('T')?new Date(date).toLocaleString('en-US',{timeZone:'America/Chicago'}):date)} · ${esc(why)}</a>`).join(''))+
-  section('Export your data',btn('Complete app data · JSON','json')+btn('History · CSV','csv')+btn('Print history','print')+note('Recover from a copy in Sheets after backing up the current workbook. Keep device queues until sync completes.'));
+  section('Export your data',(db().backups?.length?`<a target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(db().backups[0][2])}/export?format=xlsx">Latest backup · Excel</a>`:'')+btn('Complete app data · JSON','json')+btn('History · CSV','csv')+btn('Print history','print')+note('Recover from a copy in Sheets after backing up the current workbook. Keep device queues until sync completes.'));
 actions.page=open;
 actions.cancelImport=()=>{preview=null;render();};
 actions.backup=async()=>{const res=await write({kind:'backup'});if(res.id){toast('Backup created');scheduleSync();}};
@@ -134,10 +140,14 @@ actions.print=()=>{open('print');window.print();};
 pages.print=()=>allRows().sort((a,b)=>a.date.localeCompare(b.date)).map(h=>note([h.date,h.dr,title(h),ratingLabel(h.rating)].join(' · '))).join('');
 export const club={
   identity:id,
+  format:m=>JSON.stringify([m.section,m.volumeOz,m.price]),
+  prepareLog(){
+    if(page==='detail'&&returnPage==='picks')state.who=browseDraft.member||user();
+  },
   recommend(){open('picks');draft.member=state.who||user();render();},
   close(){page='';draft={};preview=null;},
   connect(ctx){
-    ({state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate}=ctx);
+    ({openEdit,state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate}=ctx);
     document.addEventListener('input',e=>{const el=e.target;if(el.dataset.draft)draft[el.dataset.draft]=el.value;});
     document.addEventListener('change',async e=>{
       const el=e.target;
@@ -162,7 +172,7 @@ export const club={
       main.innerHTML=`<div class="pad stack club">${btn('‹ Back','back','','linkish')}${pages[page]()}</div>`;return;
     }
     if(view==='more')main.querySelector('.pad').insertAdjacentHTML('afterbegin',`<div class="club shortcuts">${links.map(([l,p])=>nav(l,p)).join('')}</div>`);
-    if(view==='home')main.querySelector('.members').insertAdjacentHTML('afterend',homeLinks.map(f=>f()).join(''));
+    if(view==='home')main.querySelector('[data-action="open-day"]').insertAdjacentHTML('afterend',homeLinks.map(f=>f()).join(''));
     for(const hook of hooks)hook(main,view,dv);
   }
 };
@@ -265,8 +275,8 @@ pages.detail=()=>{
   const format=x=>[x.section,x.volumeOz?x.volumeOz+' oz':'',x.abv?String(x.abv).replace('%','')+'% ABV':'',x.price].filter(Boolean).join(' · ');
   return `<span class="label">${esc(m.brewery)}</span><h2>${esc(m.name)}</h2>
   ${note([flavorFamily(m),place.state,place.country,info.style].filter(Boolean).join(' · '))}
-  ${current?section(activeMonth()||'Current menu',note(format(current))+note(current.notes||current.listing||'')+
-    (info.unavailable?note('Marked unavailable'):`<button class="primary" data-action="quicklog" data-key="${esc(current.key)}">Log this beer</button>`)):note('Not on the current menu.')}
+  ${current?section(activeMonth()||'Current menu',data().menu.filter(x=>id(x)===selected).map(x=>note(format(x))+note(x.notes||x.listing||'')+
+    (info.unavailable?note('Marked unavailable'):`<button class="primary" data-action="quicklog" data-format="${esc(club.format(x))}" data-key="${esc(x.key)}">Log · ${esc(x.section)} ${esc(x.price)}</button>`)).join('')):note('Not on the current menu.')}
   <a href="${esc(untappd(m,info.url))}" target="_blank" rel="noopener noreferrer">${urls.test(info.url)?'View beer on Untappd':'Search Untappd for this beer'} ↗</a>
   ${section('Collections',`<div class="chips">${members().map(p=>toggle(p,'reader',p,who===p)).join('')}</div>
     <div class="chips">${listKinds.map(l=>toggle(l,'list',l,hasList(who,m,l))).join('')}${toggle('Shared wishlist','list','Both',hasList('Both',m,'Want to try'))}</div>`)}
@@ -357,7 +367,8 @@ function picks(person,mode,lookup=catalog()){
     const low=Math.min(...ranks),avg=ranks.reduce((a,b)=>a+b,0)/ranks.length;
     result.push({m,why,score:mode==='Surprise me'?Math.random():low*.65+avg*.35-(mode==='Best value'?cost*.08:0)});
   }
-  return result.sort((a,b)=>b.score-a.score);
+  const sorted=result.sort((a,b)=>b.score-a.score), seen=new Set();
+  return sorted.filter(({m})=>{const k=id(m);if(seen.has(k))return false;seen.add(k);return true;});
 }
 const meter=(label,count,total)=>`<div><div class="title-row"><span>${esc(label)}</span><b>${esc(count)}</b></div><div class="meter"><i style="width:${Math.max(0,Math.min(100,100*count/Math.max(1,total)))}%"></i></div></div>`;
 const textarea=(key,label,value)=>`<label class="field"><span>${esc(label)}</span><textarea rows="3" maxlength="1500" data-draft="${key}">${esc(draft[key]??value??'')}</textarea></label>`;
@@ -405,3 +416,224 @@ pages.picks=()=>{
 actions.shuffle=()=>render();
 homeLinks.push(()=>nav('Find a match for James, Rachel or both','picks'));
 export {picks,summarize};
+
+
+/* 4D — visit receipts, comparisons, milestones and filtered analytics. */
+const visitKey=day=>'visit:day:'+day;
+const dollars=(n)=>Math.round((n+Number.EPSILON)*100)/100;
+function bill(prices,tax=0,tip=0,discount=0,shared=0){
+  const known=prices.filter(Number.isFinite);
+  const subtotal=dollars(Math.max(0,known.reduce((a,b)=>a+b,0)+shared-discount));
+  const taxes=dollars(subtotal*tax/100),gratuity=dollars(subtotal*tip/100);
+  return {subtotal,taxes,gratuity,total:dollars(subtotal+taxes+gratuity),missing:prices.length-known.length};
+}
+function pricedRows(){
+  const costs=new Map(),seen=new Map();
+  for(const [k,record] of Object.entries(records())){
+    if(!k.startsWith('visit:cost:'))continue;
+    const v=record.value;
+    for(const dr of v.who==='Both'?members():[v.who]){
+      const sig=JSON.stringify([dr,v.date,key(v)]);
+      if(!costs.has(sig))costs.set(sig,[]);
+      costs.get(sig).push(v);
+    }
+  }
+  const rows=allRows(),counts=new Map();
+  const signature=h=>JSON.stringify([h.dr,h.date,key(h)]);
+  for(const h of rows)counts.set(signature(h),(counts.get(signature(h))||0)+1);
+  return rows.map(h=>{
+    const sig=signature(h),i=seen.get(sig)||0;seen.set(sig,i+1);
+    const prices=costs.get(sig)||[],manual=read(visitKey(h.date)).prices?.[sig+'#'+i];
+    const captured=prices.length===counts.get(sig)?prices[i]?.amount:null;
+    return {...h,sig:sig+'#'+i,amount:manual!==undefined?price(manual):price(captured)};
+  });
+}
+club.capture=async entry=>{
+  if(!Number.isFinite(entry.amount))return;
+  if(!db().records) {
+    if(data().version<5)return;
+    throw Object.assign(Error('Price pending. Sync again.'),{retryable:true});
+  }
+  const k='visit:cost:'+entry.id;
+  if(records()[k])return;
+  try{
+    await write({key:k,rev:0,value:{amount:entry.amount,date:entry.date,who:entry.who,brewery:entry.brewery,name:entry.name}});
+  }catch(e){
+    if(e.code==='conflict')return;
+    throw Object.assign(Error('Beer saved. Price pending. Retry sync.'),{retryable:true});
+  }
+};
+club.price=price;
+let visitDay='';
+const numInput=(k,label,v)=>field(k,label,v??'','number','min="0" step="0.01"');
+function visitView(){
+  const rows=pricedRows().filter(h=>h.date===visitDay),v=read(visitKey(visitDay));
+  const amounts=rows.map((h,i)=>price(draft['amount'+i]??h.amount));
+  const get=f=>Number(draft[f]??v[f]??0);
+  const b=bill(amounts,get('tax'),get('tip'),get('discount'),get('shared'));
+  return `<h2>${esc(fmtDate(visitDay,true))}</h2>
+  ${note(v.finished?'Visit reviewed · You can still make corrections.':'Enter what you actually paid, including specials. Leave unknown amounts blank.')}
+  ${members().map(dr=>{
+    const subset=rows.map((h,i)=>({...h,i})).filter(h=>h.dr===dr);
+    const sums=bill(subset.map(h=>amounts[h.i]));
+    return section(dr+' · '+(subset.length===sums.missing?'No prices':money(sums.subtotal)),subset.map(h=>
+      numInput('amount'+h.i,h.name+' · '+ratingLabel(h.rating)+(h.pending?' · queued':''),h.amount)+
+      (h.pending?'':btn('Edit rating or entry','visitEdit',h.i,'linkish'))).join('')+
+      note(subset.length+' entries · '+subset.filter(h=>!h.rating).length+' unrated · '+sums.missing+' missing prices'));
+  }).join('')}
+  ${section('Shared bill',`<div class="shortcuts">${numInput('tax','Tax %',v.tax)}${numInput('tip','Tip %',v.tip)}${numInput('discount','Discount ($)',v.discount)}${numInput('shared','Shared extras ($)',v.shared)}</div>
+  ${note('Tax and tip use the discounted subtotal. Enter percentages explicitly.')}
+  ${btn('Recalculate','recalc')}
+  <div id="receipt">${note('Subtotal '+money(b.subtotal)+' · Tax '+money(b.taxes)+' · Tip '+money(b.gratuity))}
+  <h3>${b.missing?'Partial estimate':'Estimate'} · ${money(b.total)}</h3>${b.missing?note(b.missing+' unpriced selections excluded.'):''}</div>`)}
+  ${textarea('visitNote','Visit notes',v.notes)}
+  ${btn('Save changes','saveVisit','save')}${btn('Finish visit','saveVisit','finish','primary')}
+  <button class="secondary" data-action="go" data-val="history">Edit beers & ratings in History</button>`;
+}
+pages.receipt=visitView;
+actions.receipt=day=>{visitDay=day;open('receipt');};
+actions.visitEdit=i=>{
+  const h=pricedRows().filter(r=>r.date===visitDay)[i];
+  if(!h||h.pending)return;
+  if(Object.keys(draft).length&&!confirm('Leave unsaved bill changes to edit this beer?'))return;
+  state.histRefs=[[{...h,drinker:h.dr}]];
+  club.close();openEdit(0);
+};
+actions.recalc=()=>render();
+actions.saveVisit=async mode=>{
+  const rows=pricedRows().filter(h=>h.date===visitDay),k=visitKey(visitDay),v=read(k),prices={};
+  if(rows.some(h=>h.pending))throw Error('Sync pending beers before saving this visit.');
+  const next={notes:draft.visitNote??v.notes??'',finished:mode==='finish'||!!v.finished,prices};
+  for(const f of ['tax','tip','discount','shared']){
+    next[f]=Number(draft[f]??v[f]??0);
+    if(!(next[f]>=0&&next[f]<=100000))throw Error('Check amounts and rates.');
+  }
+  rows.forEach((h,i)=>{
+    const raw=draft['amount'+i]??h.amount??'';
+    if(raw!==''&&price(raw)==null)throw Error('Use positive prices with at most two decimals.');
+    prices[h.sig]=raw;
+  });
+  await save(k,next);
+};
+hooks.push((main,view)=>{
+  if(view==='tonight'){
+    const day=state.day||barNight();
+    const rows=pricedRows().filter(h=>h.date===day);
+    if(rows.length){
+      const b=bill(rows.map(h=>h.amount));
+      main.querySelector('.day-nav').insertAdjacentHTML('afterend',btn('Review visit & bill · '+(b.missing===rows.length?'Add prices':money(b.subtotal)+(b.missing?' known':'')),'receipt',day));
+    }
+  }
+  if(view==='history')main.querySelector('.pad')?.insertAdjacentHTML('afterbegin',`<div class="shortcuts">${nav('Visits & spending','visits')}${nav('Statistics','stats')}</div>`);
+});
+links.unshift(['Visits & spending','visits'],['Statistics','stats'],['James vs. Rachel','compare'],['Milestones','goals']);
+pages.visits=()=>{
+  const rows=pricedRows(),dates=[...new Set(rows.map(h=>h.date).filter(Boolean))].sort().reverse();
+  return '<h2>Visits & spending</h2>'+note('One visit per bar date. Prices are captured on new logs or entered by hand.')+
+    dates.map(day=>{
+      const items=rows.filter(h=>h.date===day),v=read(visitKey(day)),b=bill(items.map(h=>h.amount),v.tax,v.tip,v.discount,v.shared);
+      return `<button class="entry" data-club="receipt" data-v="${esc(day)}"><strong>${esc(fmtDate(day))} ${v.finished?'✓':''}</strong><small>${items.length} entries · ${b.missing===items.length?'Prices unknown':(b.missing?'Partial ':'')+money(b.total)} ${esc(v.notes?.slice(0,90))}</small></button>`;
+    }).join('');
+};
+const group=(rows,fn)=>{
+  const groups=new Map();
+  for(const h of rows){const k=fn(h)||'Unknown';if(!groups.has(k))groups.set(k,[]);groups.get(k).push(h);}
+  return [...groups];
+};
+function bars(label,rows,fn){
+  const counts=group(rows,fn).sort((a,b)=>b[1].length-a[1].length);
+  return section(label,counts.slice(0,10).map(([name,list])=>meter(name,list.length,counts[0][1].length)).join('')||
+    note('No records for this range.'));
+}
+function uniqueRows(rows){
+  const seen=new Set();
+  return [...rows].sort((a,b)=>a.date.localeCompare(b.date)||(a.row||0)-(b.row||0)).filter(h=>{
+    const k=id(h);if(seen.has(k))return false;seen.add(k);return true;
+  });
+}
+pages.stats=()=>{
+  const lookup=catalog(),rows=pricedRows(),dr=draft.member||user(),range=draft.range||'All time';
+  const now=new Date(),year=String(now.getFullYear()),last=new Date(now);last.setFullYear(now.getFullYear()-1);
+  const from=range==='Custom'?draft.from:range==='This year'?year+'-01-01':range==='Last 12 months'?barNight(last):'';
+  const to=range==='Custom'?draft.to:'';
+  const style=h=>flavorFamily(lookup.get(id(h))||h)||'Unknown';
+  const country=h=>origin(lookup.get(id(h))?.origin).country;
+  const match=rows.filter(h=>(!draft.country||draft.country==='All origins'||country(h)===draft.country)&&(dr==='Both'||h.dr===dr)&&(!from||h.date>=from)&&(!to||h.date<=to)&&
+    (!draft.style||draft.style==='All styles'||style(h)===draft.style)&&normalize(h.brewery).includes(normalize(draft.brewery||'')));
+  const sets=uniqueRows(match),dated=uniqueRows(match.filter(h=>h.date)),byMonth=group(match.filter(h=>h.date),h=>h.date.slice(0,7)).sort((a,b)=>b[0].localeCompare(a[0]));
+  const expenses=bill(match.map(h=>h.amount));
+  return `<h2>Statistics</h2><div class="shortcuts">${select('member','Member',[...members(),'Both'],dr)}${select('range','Period',['All time','This year','Last 12 months','Custom'],range)}
+  ${range==='Custom'?field('from','From','','date')+field('to','Through','','date'):''}
+  ${select('style','Style',['All styles',...new Set(rows.map(style))],'All styles')}${select('country','Origin',['All origins',...new Set(rows.map(country).filter(Boolean).sort())],'All origins')}${field('brewery','Brewery contains')}</div>${btn('Apply filters','recalc')}
+  ${section('In this selection',note(match.length+' entries · '+sets.length+' distinct beers · '+new Set(match.map(h=>h.date).filter(Boolean)).size+' visits · '+match.filter(h=>!h.date).length+' undated')+
+    note(new Set(match.map(h=>normalize(h.brewery))).size+' breweries · '+new Set(match.map(country).filter(Boolean)).size+' known countries')+
+    meter('Rated',match.filter(h=>h.rating).length,match.length)+note((expenses.missing===match.length?'No known prices':money(expenses.subtotal)+' in known beer prices')+' · '+expenses.missing+' unpriced. Excludes tax, tips and shared extras.'))}
+  ${bars('Styles',match,style)}${bars('Ratings',match,h=>ratingLabel(h.rating))}${bars('Most visited breweries',match,h=>h.brewery)}
+  ${originMap(match,country)}${bars('Countries',match,country)}${bars('US states',match.filter(h=>origin(lookup.get(id(h))?.origin).state),h=>origin(lookup.get(id(h))?.origin).state)}
+  ${bars('Repeat selections',match.filter(h=>!sets.includes(h)),title)}
+  ${section('Progress & monthly spending',byMonth.map(([t,list])=>{
+    const b=bill(list.map(h=>h.amount)),fav=group(list.filter(h=>['love','like'].includes(h.rating)),style).sort((a,b)=>b[1].length-a[1].length)[0];
+    return meter(t+' · '+(b.missing===list.length?'No prices':money(b.subtotal)+(b.missing?' partial':''))+(fav?' · '+fav[0]:''),dated.filter(h=>h.date.slice(0,7)<=t).length,dated.length);
+  }).join('')+note('Bars count cumulative distinct beers within the filters. Monthly styles use positive ratings and available catalog matches.'))}`;
+};
+function compare(rows){
+  const [a,b]=members(),map=dr=>new Map(rows.filter(h=>h.dr===dr).sort((x,y)=>x.date.localeCompare(y.date)).map(h=>[id(h),h]));
+  const x=map(a),y=map(b),common=[...x.keys()].filter(k=>y.has(k)),rated=common.filter(k=>x.get(k).rating&&y.get(k).rating);
+  const delta=k=>Math.abs(values[x.get(k).rating]-values[y.get(k).rating]);
+  return {common,rated,score:rated.length?Math.round(100*(1-rated.reduce((sum,k)=>sum+delta(k),0)/(4*rated.length))):null,
+    groups:{'Both loved':rated.filter(k=>x.get(k).rating==='love'&&y.get(k).rating==='love'),
+      'Strong disagreements':rated.filter(k=>delta(k)>=2),
+      'James loved · new to Rachel':[...x.keys()].filter(k=>!y.has(k)&&x.get(k).rating==='love'),
+      'Rachel loved · new to James':[...y.keys()].filter(k=>!x.has(k)&&y.get(k).rating==='love'),
+      'Both tried':common}};
+}
+pages.compare=()=>{
+  const rows=allRows(),map=catalog(),v=compare(rows);
+  return `<h2>James & Rachel</h2><div class="members">${members().map(dr=>{
+    const h=rows.filter(x=>x.dr===dr);
+    return section(dr,note(uniqueRows(h).length+' unique · '+h.length+' entries')+note(new Set(h.map(x=>normalize(x.brewery))).size+' breweries')+
+      note(h.filter(x=>x.rating).length+' ratings'));
+  }).join('')}</div>
+  ${section('Taste agreement',note((v.score==null?'No paired ratings yet':v.score+'% across '+v.rated.length+' paired ratings')+' · '+v.common.length+' shared beers')+note('Uses the latest entry per person and beer. Each step between ratings subtracts 25 percentage points from that pair.'))}
+  ${Object.entries(v.groups).map(([label,keys])=>`<details><summary>${esc(label)} · ${keys.length}</summary>${keys.map(k=>detailButton(map.get(k),onMenu(map.get(k))?'Available':'Off menu')).join('')}</details>`).join('')}`;
+};
+pages.goals=()=>'<h2>Milestones</h2>'+note('Calculated from distinct beers and confirmed aliases. Record the pub’s official count separately.')+
+  members().map(dr=>{
+    const unique=uniqueRows(derived().history[dr].filter(h=>!h.pending)),g=read('goal:'+dr),n=unique.length;
+    const dated=uniqueRows(derived().history[dr].filter(h=>!h.pending&&h.date));
+    return section(dr+' · '+n,note((n-dated.length)+' undated beer'+(n-dated.length===1?'':'s')+' excluded from milestone dates.')+field('count'+dr,'Official count',g.count,'number','min="0" step="1"')+
+      note(g.count!==''&&g.count!=null?'Official minus calculated · '+(g.count-n):'No official count recorded')+
+      [1,100,200,300].map((t,i)=>{
+        const h=dated[t-1],name=['First recorded beer','Club T-shirt','$100 gift card & plaque','Club mug'][i];
+        return `<article class="plaque">${meter(t+' · '+name,Math.min(t,n),t)}${h?detailButton(h,h.date):note(t<=n?'Reached · date uncertain':(t-n)+' remaining')}
+        ${t>1?select('reward'+dr+t,'Reward',['Unclaimed','Claimed'],g[t]||'Unclaimed'):''}</article>`;
+      }).join('')+
+      note(new Set(unique.map(h=>normalize(h.brewery))).size+' breweries explored · '+unique.filter(h=>read(tasteKey(dr,h)).notes).length+' beers with notes')+
+      btn('Save '+dr+'’s official record','goals',dr));
+  }).join('');
+actions.goals=async dr=>{
+  const k='goal:'+dr,v=read(k),count=draft['count'+dr]??v.count??'';
+  if(count!==''&&(!Number.isInteger(+count)||+count<0))throw Error('Enter a whole count.');
+  const next={count};for(const t of [100,200,300])next[t]=draft['reward'+dr+t]??v[t]??'Unclaimed';
+  await save(k,next);
+};
+export {bill,compare,uniqueRows};
+
+function originMap(rows,country){
+  const totals=new Map(group(rows,h=>{
+    const c=country(h);return c==='England'||c==='Scotland'?'United Kingdom':c;
+  }).map(([name,list])=>[name,list.length]));
+  const paths=Object.entries(world).map(([name,path])=>{
+    const n=totals.get(name)||0;
+    return `<path d="${path}" stroke="#12281a" stroke-width=".9" fill="${n>10?'#f4cd83':n?'#b99054':'#405a49'}"><title>${esc(name)} · ${n}</title></path>`;
+  }).join('');
+  return section('Origins',`<svg viewBox="0 0 1080 500" role="img" aria-label="Origins of catalog matches highlighted in gold" style="width:100%;height:auto">${paths}</svg>`+
+    note('Gold marks origins represented in this selection. England and Scotland share the UK outline. Use Origin to filter. Map data from Natural Earth, public domain.'));
+}
+
+// The home panel is a shortcut. No list or rating changes are made here.
+homeLinks.push(()=>{
+  const match=picks(user(),'Best match')[0];
+  if(!match)return '';
+  return `<section class="club member"><span class="label">Suggested for ${esc(user())}</span>${detailButton(match.m,match.m.price)}${note(match.why[0])}</section>`;
+});

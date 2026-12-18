@@ -231,3 +231,10 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 
 .rate-seg button {min-width:0;padding-inline:2px}
 .club .member .entry strong {font-size:19px}
+
+.club .plaque{border:1px solid var(--brass);border-radius:12px;background:var(--deep);padding:14px;margin-top:8px}
+.club .title-row{flex-wrap:wrap;gap:6px;margin-block:8px}
+.club .title-row b{color:var(--brass-hi)}
+.club .meter{margin-block:6px}
+.club textarea{resize:vertical}
+.club button:disabled{opacity:.55}

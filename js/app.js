@@ -156,6 +156,7 @@ async function sync({ full = true } = {}) {
         if (!res?.results?.some(x => x.id === entry.id && ['saved','duplicate'].includes(x.status)))
           throw new Error('Save unconfirmed. Retry sync.');
         if (res?.results?.some(x => x.rows?.some(r => r.warning))) toast(`${entry.name} saved, but its date didn’t stick. Check the sheet.`);
+        await club.capture(entry);
         // an older backend drops pour and ABV: keep them on this phone until it can take them
         if ((state.data?.version ?? 0) < 4 && (entry.pour !== '' && entry.pour != null || entry.abv !== '' && entry.abv != null)) {
           state.extras.push({ id: entry.id, who: entry.who, date: entry.date, brewery: entry.brewery, name: entry.name, pour: entry.pour ?? '', abv: entry.abv ?? '' });
@@ -229,6 +230,10 @@ async function backfillExtras() {
 }
 
 /* ---------- actions ---------- */
+function selectedListing(){
+  return state.data.menu.find(m=>m.key===state.selectedKey &&
+    (!state.format || club.format(m)===state.format));
+}
 function logSelected() {
   const d = state.data;
   let brewery, name, key = '', item = null;
@@ -237,7 +242,7 @@ function logSelected() {
     name = $('#m-name')?.value.trim();
     if (!brewery || !name) return toast('Add both a brewery and a beer name');
   } else {
-    item = d.menu.find(m => m.key === state.selectedKey);
+    item = selectedListing();
     if (!item) return;
     brewery = item.brewery; name = item.name; key = item.key;
   }
@@ -254,7 +259,7 @@ function logSelected() {
     return toast(`${over.join(' & ')} already ${over.length > 1 ? 'have' : 'has'} ${SESSION_CAP} for this day. Tap Log again to log it anyway.`);
   }
   const ratings = Object.fromEntries(targetsOf(who).map(d => [d, state.rate[d] || '']));
-  const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, ratings, pour, abv, createdAt: Date.now() };
+  const entry = { id: newEntryId(), who, date: state.date || barNight(), brewery, name, menuKey: key, amount:day===barNight() ? club.price(item?.price) : null, ratings, pour, abv, createdAt: Date.now() };
   if (!state.date || day < '2021-01-01' || day > today() || brewery.length>120 || name.length>160 || (pour !== '' && !(pour >= 1 && pour <= 40)) ||
       (abv !== '' && !(abv >= 0 && abv <= 20)) || document.querySelector('#main input:invalid'))
     return toast('Check name lengths, date, pour (1–40 oz) and ABV (0–20%).');
@@ -384,9 +389,9 @@ function searchResults(dv) {
   if (!items.length) return `<p class="empty">${words.length ? 'Nothing on the menu matches. <button type="button" class="linkish" data-action="manual">Enter it by hand</button>' : 'Type to search the menu.'}</p>`;
   const head = words.length ? '' : '<h3 class="sub">New this month, not tried yet</h3>';
   return head + items.map(m => {
-    const sel = m.key === state.selectedKey;
+    const sel = selectedListing()===m;
     const had = targetsOf(who).map(dr => dv.tried[dr].get(m.key) ? `${dr} had it ${fmtDate(dv.tried[dr].get(m.key).date)} ${ratingEmoji(dv.tried[dr].get(m.key).rating)}` : '').filter(Boolean);
-    return `<button type="button" class="pick${sel ? ' selected' : ''}" data-action="pick" data-key="${esc(m.key)}" aria-pressed="${sel}">
+    return `<button type="button" class="pick${sel ? ' selected' : ''}" data-action="pick" data-format="${esc(club.format(m))}" data-key="${esc(m.key)}" aria-pressed="${sel}">
       <span class="pick-top"><span class="beer">${esc(m.name)}</span><span class="price">${esc(m.price)}</span></span>
       <span class="meta">${itemMeta(m)}</span>
       <span class="badges">${m.isNew ? '<span class="badge new">NEW</span>' : ''}${newnessBadge(m, dv, who)}</span>
@@ -549,7 +554,7 @@ async function saveEdit() {
     const original = state.outbox;
     state.outbox = original.flatMap(x => {
       if (!ids.has(x.id)) return [x];
-      const changed = { ...x,...set,ratings:{...x.ratings,...newRatings},menuKey:menuItemFor(state.data.menu,set.brewery,set.name)?.key ?? '' };
+      const changed = { ...x,...set,amount:sameBeer(x,set)?x.amount:null,ratings:{...x.ratings,...newRatings},menuKey:menuItemFor(state.data.menu,set.brewery,set.name)?.key ?? '' };
       if (x.who !== 'Both' || pending.length===2) return [changed];
       const other = drinkers().find(d=>d!==pending[0].drinker);
       return [{...x,who:other},{...changed,id:newEntryId(),who:pending[0].drinker}];
@@ -671,7 +676,7 @@ function pourSection(item) {
 
 function viewLog(dv) {
   const who = state.who || 'Both';
-  const sel = state.data.menu.find(m => m.key === state.selectedKey);
+  const sel = selectedListing();
   const label = state.manual ? 'Log it' : sel ? `Log ${sel.name}` : 'Pick a beer';
   return `${tierStrip(dv)}
   <div class="pad stack">
@@ -740,7 +745,7 @@ function notTriedRows(dv) {
           <span class="meta">${esc(m.brewery)}${m.abv ? ` · ${esc(m.abv)}%` : ''}${m.volumeOz ? ` · ${esc(parseFloat(m.volumeOz))} oz` : ''}${m.price ? ` · ${esc(m.price)}` : ''}${sorted ? ` · ${esc(flavorFamily(m) || m.section)}` : ''}</span>
         </div>
         <div class="row-who">${cell(a, m)}${cell(b, m)}</div>
-        <button type="button" class="round" data-action="quicklog" data-key="${esc(m.key)}" aria-label="Log ${esc(m.name)}">
+        <button type="button" class="round" data-action="quicklog" data-format="${esc(club.format(m))}" data-key="${esc(m.key)}" aria-label="Log ${esc(m.name)}">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
       </li>`).join('')}</ul>`).join('');
 }
@@ -839,10 +844,11 @@ function historyRows(dv) {
   const total = rows.length;
   rows = rows.slice(0, state.histLimit);
   if (!rows.length) return '<p class="empty">No matches.</p>';
-  let last = '';
+  let last = null;
   state.histRefs = rows.map(r => r.refs);
   let html = `<p class="count">${total} entr${total === 1 ? 'y' : 'ies'}</p><ul class="rows">`;
   for (const [ri, r] of rows.entries()) {
+    if (!r.date && last!=='') {html+='</ul><h3 class="group">Date missing · tap to correct</h3><ul class="rows">';last='';}
     if (r.date !== last) { html += `</ul><h3 class="group"><button type="button" class="linkish day-link" data-action="open-day" data-val="${esc(r.date)}">${esc(fmtDate(r.date, true))} ›</button></h3><ul class="rows">`; last = r.date; }
     const both = r.who.length > 1;
     html += `<li><button type="button" class="row row-btn" data-action="edit-open" data-val="${ri}" aria-label="Fix or delete ${esc(r.brewery)} ${esc(r.name)}">
@@ -937,7 +943,7 @@ function viewSignIn() {
 /* ---------- render ---------- */
 function home(dv) {
   const cards = drinkers().map(dr => {
-    const fresh = state.data.menu.filter(m=>!dv.tried[dr].has(m.key)).length;
+    const fresh = new Set(state.data.menu.filter(m=>!dv.tried[dr].has(m.key)).map(club.identity)).size;
     const likes = new Map();
     for (const h of withItems(dv.history[dr])) {
       if (!h.item || !['love','like'].includes(h.rating)) continue;
@@ -970,7 +976,7 @@ function moreView(dv) {
     <button class="secondary" data-action="go" data-val="repeats">Review repeats</button></div>`;
 }
 
-club.connect({state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate});
+club.connect({openEdit,state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate});
 function render() {
   const st = statusText();
   $('#status').className = `status ${st.cls}`;
@@ -1030,10 +1036,10 @@ document.addEventListener('click', (ev) => {
     case 'open-day': club.close(); state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
     case 'pick':
       state.rate={}; state.second='';
-      state.selectedKey = state.selectedKey === key ? null : key; state.pour = null; state.abv = ''; render(); break;
-    case 'quicklog': club.close();
+      state.selectedKey = state.selectedKey === key && state.format===btn.dataset.format ? null : key; state.format=btn.dataset.format; state.pour = null; state.abv = ''; render(); break;
+    case 'quicklog': club.prepareLog(); club.close();
       state.rate={}; state.pour=null; state.second=state.abv='';
-      state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
+      state.format=btn.dataset.format; state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
       state.view = 'log'; store.set('view', 'log'); state.manual = false; window.scrollTo(0, 0); render(); break;
     case 'log': logSelected(); break;
     case 'undo': undoLast(); break;
@@ -1046,7 +1052,7 @@ document.addEventListener('click', (ev) => {
     case 'rep-diff': decideRepeat(key, Number(val), 'different'); break;
     case 'pickme': club.recommend(); break;
     case 'special':
-      state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
+      state.format=btn.dataset.format; state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
       state.manual = false; render(); $('#results')?.scrollIntoView({ block: 'nearest' }); break;
     case 'edit-open': openEdit(Number(val)); break;
     case 'rate': state.rate[key] = val; render(); break;
