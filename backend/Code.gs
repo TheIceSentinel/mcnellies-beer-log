@@ -21,7 +21,7 @@ const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Nam
 const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
 const EXCLUDED_MENU_SECTIONS = ['beer mixes', 'non-alcoholics']; // v4: non-alcoholic items aren't part of the club
 const MAX_ENTRIES_PER_CALL = 50;
-const API_VERSION = 5;
+const API_VERSION = 6;
 /** Ratings live in column D of each drinker's tab. Blank means neutral. */
 const RATING_WORDS = { neutral: 'Neutral', love: 'Love', like: 'Like', dislike: 'Dislike', hate: 'Hate' };
 const RATING_HEADER = 'Rating';
@@ -131,26 +131,42 @@ function logEntries_(entries, user) {
   try {
     const ss = SpreadsheetApp.getActive();
     const log = ensureLog_(ss);
-    const seen = new Set(columnValues_(log, 1));
+    const logged=log.getDataRange().getValues().slice(1);
+    const seen = new Map(logged.map(row=>[String(row[0]),row]));
     const tz = ss.getSpreadsheetTimeZone(); // may differ from the script's time zone
     const results = [];
     clean.forEach(function (en) {
-      if (seen.has(en.id)) { results.push({ id: en.id, status: 'duplicate' }); return; }
+      if (seen.has(en.id)) {
+        const prior=seen.get(en.id);
+        if(prior[2]!==en.who || isoDate_(prior[3],tz)!==en.date ||
+           stripQuote_(prior[4])!==en.brewery || stripQuote_(prior[5])!==en.name)
+          throw apiError_('conflict','Already saved with other details. Check History.');
+        const refs=String(prior[9]).split(',');
+        const verified=refs.map(ref=>{
+          const [dr,num]=ref.split(':'),row=Number(num);
+          if(!DRINKERS.includes(dr)||!Number.isInteger(row)||row<2)throw apiError_('conflict','Check original log reference');
+          const sh=ss.getSheetByName(dr),v=sh.getRange(row,1,1,3).getValues()[0];
+          if(stripQuote_(v[1])!==en.brewery || stripQuote_(v[2])!==en.name || isoDate_(v[0],tz)!==en.date)
+            throw apiError_('conflict','Previously logged entry changed. Check History before retrying.');
+          return {drinker:dr,row:row};
+        });
+        results.push({ id: en.id, status: 'duplicate', rows:verified }); return;
+      }
       const day = Utilities.parseDate(en.date, tz, 'yyyy-MM-dd'); // midnight in the sheet's zone
       const targets = en.who === 'Both' ? DRINKERS : [en.who];
       targets.forEach(function (d) { ensureExtraColumns_(ss.getSheetByName(d)); });
       const rows = targets.map(function (d) {
         const sh = ss.getSheetByName(d);
         const r = sh.getLastRow() + 1;
-        sh.getRange(r, 1, 1, 6).setValues([[day, safeText_(en.brewery), safeText_(en.name), ratingWord_(en.ratings[d]), en.pour, en.abv]]);
+        sh.getRange(r, 1, 1, 6).setValues([[daySerial_(en.date), safeText_(en.brewery), safeText_(en.name), ratingWord_(en.ratings[d]), en.pour, en.abv]]);
         sh.getRange(r, 1).setNumberFormat('M/d/yyyy');
         const out = { drinker: d, row: r };
-        if (!confirmDate_(sh, r, day)) out.warning = 'date_not_saved';
+        if (!confirmDate_(sh, r, en.date, tz)) out.warning = 'date_not_saved';
         return out;
       });
       log.appendRow([en.id, new Date(), en.who, day, safeText_(en.brewery), safeText_(en.name), en.menuKey, user.email,
         'add', rows.map(function (x) { return x.drinker + ':' + x.row; }).join(','), '']);
-      seen.add(en.id);
+      seen.set(en.id,[en.id,null,en.who,en.date,en.brewery,en.name,null,null,"add",rows.map(x=>x.drinker+":"+x.row).join(",")]);
       results.push({ id: en.id, status: 'saved', rows: rows });
     });
     SpreadsheetApp.flush();
@@ -250,10 +266,13 @@ function changeRows_(changes, user, mode) {
     const results = [];
     clean.slice().sort(function (a, b) { return b.row - a.row; }).forEach(function (c) {
       if (mode === 'edit') {
-        const day = Utilities.parseDate(c.set.date, tz, 'yyyy-MM-dd');
-        c.sheet.getRange(c.row, 1, 1, 3).setValues([[day, safeText_(c.set.brewery), safeText_(c.set.name)]]);
-        c.sheet.getRange(c.row, 1).setNumberFormat('M/d/yyyy');
-        confirmDate_(c.sheet, c.row, day);
+        if(c.set.date!==c.cur.date){
+          const cell=c.sheet.getRange(c.row,1);
+          cell.setValue(daySerial_(c.set.date)).setNumberFormat('M/d/yyyy');
+          if(!confirmDate_(c.sheet,c.row,c.set.date,tz))throw apiError_('conflict','Date was not saved. Check this entry in History.');
+        }
+        if(c.set.brewery!==c.cur.brewery||c.set.name!==c.cur.name)
+          c.sheet.getRange(c.row,2,1,2).setValues([[safeText_(c.set.brewery),safeText_(c.set.name)]]);
         if (c.set.rating !== undefined) { ensureRatingColumn_(c.sheet); c.sheet.getRange(c.row, 4).setValue(ratingWord_(c.set.rating)); }
         if (c.set.pour !== undefined || c.set.abv !== undefined) ensureExtraColumns_(c.sheet);
         if (c.set.pour !== undefined) c.sheet.getRange(c.row, 5).setValue(c.set.pour);
@@ -468,20 +487,22 @@ function ensureExtraColumns_(sh) {
  * Makes sure the date really landed in column A. One logged row once came back with a
  * blank date even though _Log had it, so check, and write it once more if needed.
  */
-function confirmDate_(sh, r, day) {
-  const cell = sh.getRange(r, 1);
-  for (let i = 0; i < 2; i++) {
-    SpreadsheetApp.flush();
-    const v = cell.getValue();
-    if (v instanceof Date && v.getTime() === day.getTime()) return true;
-    cell.setValue(day).setNumberFormat('M/d/yyyy');
-  }
+function daySerial_(iso) {
+  // Numeric dates survive Sheet filters that silently drop Apps Script Date objects.
+  const millis=Date.parse(iso+'T00:00:00Z');
+  if (!Number.isFinite(millis)||new Date(millis).toISOString().slice(0,10)!==iso)
+    throw apiError_('bad_request','Invalid calendar day');
+  return millis/86400000+25569;
+}
+function confirmDate_(sh,r,iso,tz) {
+  const cell=sh.getRange(r,1);
   SpreadsheetApp.flush();
-  const v = cell.getValue();
-  return v instanceof Date && v.getTime() === day.getTime();
+  if(isoDate_(cell.getValue(),tz)===iso)return true;
+  cell.setValue(daySerial_(iso)).setNumberFormat('M/d/yyyy');
+  SpreadsheetApp.flush();
+  return isoDate_(cell.getValue(),tz)===iso;
 }
 
-/** '' when missing; otherwise a number in range, rounded to 0.1. */
 function optionalNumber_(v, field, min, max) {
   if (v === undefined || v === null || v === '') return '';
   const n = Number(v);
@@ -515,6 +536,8 @@ function normalize_(s) {
 }
 
 function isoDate_(v, tz) {
+  if (typeof v==='number' && Number.isInteger(v) && v>=44197 && v<100000)
+    return new Date((v-25569)*86400000).toISOString().slice(0,10);
   if (v instanceof Date) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
   const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(v).trim());
   if (m) return m[3] + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2);

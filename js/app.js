@@ -123,13 +123,14 @@ function derived() {
 function statusText() {
   const waiting = state.outbox.length;
   if (storageError) return {cls:'warn',text:'Storage unavailable'};
-  if (state.failed.length) return {cls:'warn',text:state.failed.length+' need review'};
   if (state.syncing) return { cls: 'busy', text: 'Syncing…' };
   if (!navigator.onLine) return { cls: 'warn', text: waiting ? `Offline · ${waiting} waiting` : 'Offline' };
   if (!tokenFresh()) return { cls: 'warn', text: waiting ? `Sign in to sync ${waiting}` : 'Sign in to sync' };
-  if (state.error) return { cls: 'warn', text: state.error };
+  if (state.error) return { cls: 'warn', text: 'Sync incomplete' };
+  if(state.failed.length)return {cls:'warn',text:state.failed.length===1?'1 needs review':state.failed.length+' need review'};
   if (waiting) return { cls: 'busy', text: `${waiting} waiting` };
-  if (state.extras.length) return {cls:'warn',text:'Pour details pending'};
+  if (state.extras.length) return {cls:'warn',text:'Review details'};
+  if(!state.lastSync)return {cls:'warn',text:'Refresh needed'};
   return { cls: 'ok', text: `Synced ${ago(state.lastSync)}` };
 }
 
@@ -142,7 +143,11 @@ function scheduleSync(ms = 0, full = true) {
 
 async function sync({ full = true } = {}) {
   if (storageError) return render();
-  if (JSON.stringify(store.get('queueV18',legacy)) !== queueVersion) {storageError=true;return render();}
+  const latest=store.get('queueV18',legacy);
+  if(!state.syncing && JSON.stringify(latest)!==queueVersion){
+    if(!['outbox','failed','extras'].every(k=>Array.isArray(latest[k]))){storageError=true;return render();}
+    queueVersion=JSON.stringify(latest);state.outbox=latest.outbox;state.extras=latest.extras;state.failed=latest.failed;memo.key=null;
+  }
   if (state.syncing) return scheduleSync(1500, true);
   if (state.undo && Date.now() >= state.undo.until) state.undo = null;
   if (!navigator.onLine) { render(); return; }
@@ -155,7 +160,12 @@ async function sync({ full = true } = {}) {
         const res = await api.logEntries([entry]);   // 'saved' or 'duplicate' both mean it's in the sheet
         if (!res?.results?.some(x => x.id === entry.id && ['saved','duplicate'].includes(x.status)))
           throw new Error('Save unconfirmed. Retry sync.');
-        if (res?.results?.some(x => x.rows?.some(r => r.warning))) toast(`${entry.name} saved, but its date didn’t stick. Check the sheet.`);
+        if (res.results.some(x=>x.rows?.some(r=>r.warning))) {
+          state.failed.push({...entry,recorded:true,reason:'Beer recorded without a confirmed date. Correct it in History. Do not log it again.'});
+          state.outbox=state.outbox.filter(e=>e.id!==entry.id);
+          if(!persist())return;
+          continue;
+        }
         await club.capture(entry);
         // an older backend drops pour and ABV: keep them on this phone until it can take them
         if ((state.data?.version ?? 0) < 4 && (entry.pour !== '' && entry.pour != null || entry.abv !== '' && entry.abv != null)) {
@@ -164,9 +174,9 @@ async function sync({ full = true } = {}) {
         state.outbox = state.outbox.filter(e => e.id !== entry.id);
         if (!persist()) return;
       } catch (err) {
-        if (err.code === 'bad_request') {
+        if (err.code === 'bad_request' || err.code==='conflict') {
           state.outbox = state.outbox.filter(e => e.id !== entry.id);
-          state.failed.push({ ...entry, reason: err.message });
+          state.failed.push({ ...entry, recorded:err.code==='conflict', reason: err.message });
           persist();
         } else throw err;
       }
@@ -183,10 +193,10 @@ async function sync({ full = true } = {}) {
     }
   } catch (err) {
     state.error = err.code === 'network' ? 'Can’t reach the sheet, will retry'
-      : err.code === 'unauthenticated' ? null
+      : err.code === 'unauthenticated' ? 'Sign in again to refresh'
       : err.code === 'forbidden' ? 'This Google account isn’t allowed'
       : (err.message || 'Sync failed');
-    if (err.retryable || err.code === 'network') scheduleSync(30000, full);
+    if (err.retryable || err.code === 'network') scheduleSync(30000, true);
   } finally {
     state.syncing = false;
     if (!storageError && state.undo) scheduleSync(Math.max(200,state.undo.until-Date.now()+100));
@@ -203,6 +213,8 @@ async function backfillExtras() {
     const unresolved = [];
     for (const dr of targetsOf(x.who)) {
       const matches = state.data.history[dr].filter(h => sameBeer(h,x));
+      const complete=h=>['pour','abv'].every(k=>x[k]==null||x[k]===''||(h[k]!==''&&h[k]!=null&&Number(h[k])===Number(x[k])));
+      if(matches.length===1 && complete(matches[0]))continue;
       if (matches.length !== 1 || state.extras.some(y => y !== x && targetsOf(y.who).includes(dr) && sameBeer(y,x))) {
         unresolved.push(dr);
         continue;
@@ -217,9 +229,12 @@ async function backfillExtras() {
       const expect = {date:h.date, brewery:h.brewery, name:h.name};
       try {
         await api.editEntries([{drinker:dr,row:h.row,expect:{...expect,pour:h.pour,abv:h.abv},set:{...expect,...patch}}]);
-        Object.assign(h,patch);
+        const verify=await api.load();
+        const current=verify.history[dr].filter(row=>sameBeer(row,x));
+        if(current.length!==1 || !complete(current[0])) {unresolved.push(dr);continue;}
+        Object.assign(h,current[0]);
       } catch (err) {
-        if (err.code !== 'conflict') throw err;
+        if (!['conflict','bad_request'].includes(err.code)) throw err;
         unresolved.push(dr);
       }
     }
@@ -251,7 +266,8 @@ function logSelected() {
   const pour = state.pour ?? (mp.source === 'menu' && mp.oz <= 40 ? mp.oz : '');
   const abv = state.abv !== '' ? Number(state.abv) : (menuAbv(item) ?? '');
   const who = state.who || 'Both';
-  const day = state.date || barNight();
+  const day = $('#date')?.value ?? state.date;
+  state.date=day;
   const dvNow = derived();
   const over = targetsOf(who).filter(dr => dvNow.history[dr].filter(h => h.date === day).length >= SESSION_CAP);
   if (over.length && state.capOk !== `${day}|${who}|${state.selectedKey || name}`) {
@@ -272,6 +288,7 @@ function logSelected() {
   state.outbox = before.concat(entries);
   if (!persist()) { state.outbox = before; render(); return toast('Not saved. Free storage and reload.'); }
   state.manualName = state.manualBrewery = state.second = '';
+  state.date=barNight();state.pickedDate=false;
   state.capOk = null;
   state.undo = { ids: entries.map(e=>e.id), until: Date.now() + UNDO_MS };
   state.selectedKey = null; state.q = ''; state.manual = false; state.pick = null; state.picked = []; state.rate = {}; state.pour = null; state.abv = '';
@@ -535,11 +552,12 @@ function editTargets() {
 
 async function saveEdit() {
   const e = state.edit;
+  e.date=$('#e-date')?.value??e.date;
   const set = { date: e.date, brewery: String(e.brewery).trim(), name: String(e.name).trim(),
     pour: e.pour === '' || e.pour == null ? '' : Number(e.pour), abv: e.abv === '' || e.abv == null ? '' : Number(e.abv) };
   if (set.pour !== '' && !(set.pour >= 1 && set.pour <= 40)) return toast('Pour should be between 1 and 40 oz');
   if (set.abv !== '' && !(set.abv >= 0 && set.abv <= 20)) return toast('ABV should be between 0 and 20%');
-  if (!set.date || !set.brewery || !set.name) return toast('Date, brewery and beer are all needed');
+  if (!set.date || set.date>today() || set.date<'2021-01-01' || !set.brewery || !set.name) return toast('Date, brewery and beer are all needed');
   const targets = editTargets();
   if (!targets.length) return toast('Pick whose entry to change');
   if (storageError) return toast('Device storage unavailable');
@@ -866,9 +884,9 @@ function historyRows(dv) {
 function viewHistory(dv) {
   cleanSavedFilters(dv);
   const failed = state.failed.length ? `<div class="notice bad">
-      <strong>${state.failed.length} entr${state.failed.length > 1 ? 'ies' : 'y'} the sheet refused</strong>
+      <strong>${state.failed.length} entr${state.failed.length > 1 ? 'ies' : 'y'} to review</strong>
       ${state.failed.map((f, i) => `<div class="failed-row">${esc(f.date)} · ${esc(f.brewery)} ${esc(f.name)} (${esc(f.who)}): ${esc(f.reason)}
-        <button type="button" class="linkish" data-action="fix-failed" data-val="${i}">Edit</button> <button class="linkish" data-action="retry-failed" data-val="${i}">Retry</button> <button class="linkish" data-action="dismiss-failed" data-val="${i}">Discard</button></div>`).join('')}
+        ${f.recorded?'':`<button type="button" class="linkish" data-action="fix-failed" data-val="${i}">Edit</button> <button class="linkish" data-action="retry-failed" data-val="${i}">Retry</button>`} <button class="linkish" data-action="dismiss-failed"  data-val="${i}">${f.recorded?'Dismiss notice':'Discard'}</button></div>`).join('')}
     </div>` : '';
   return `<div class="pad stack">
     <div class="title-row"><h2>History</h2><span class="kicker">Since May 2021</span></div>
@@ -963,21 +981,34 @@ function home(dv) {
     ${specialsBlock(dv)}</div>`;
 }
 function moreView(dv) {
-  return `<div class="pad stack"><h2>Sync &amp; review</h2>
-    <p role="status">${esc(statusText().text)} · Backend v${Number(state.data.version)||'?'}</p>
-    <section class="member stack-sm"><h3>On this device</h3>
-    <p>${state.outbox.length} waiting · ${state.failed.length} refused · ${state.extras.length} pending details</p>
-    ${state.extras.map(x=>`<p class="note">${esc(x.who)} · ${esc(x.date)} · ${esc(x.name)} · ${esc(x.pour || '—')} oz · ${esc(x.abv ?? '—')}%</p>`).join('')}
-    ${state.extras.length ? '<p>Details remain here until a unique, matching row can be verified on backend v4.</p>' : ''}
-    <button class="primary" data-action="sync">Sync now</button>
-    <button class="secondary" data-action="go" data-val="history">History &amp; failed saves</button>
-    <button class="secondary" data-action="export">Download device backup</button></section>
-    <button class="secondary" data-action="go" data-val="review">Check names (${dv.review.length})</button>
-    <button class="secondary" data-action="go" data-val="repeats">Review repeats</button></div>`;
+  const {outbox,extras,failed}=state;
+  const pending=outbox.length+extras.length+failed.length;
+  const details=extras.map(x=>{
+    const names=targetsOf(x.who).map(dr=>{
+      const matches=state.data.history[dr].filter(h=>sameBeer(h,x));
+      return dr+' · '+(!matches.length?'No matching beer on this date':matches.length>1?'Multiple servings. Check History.':'Check saved pour and ABV');
+    });
+    return `<li>${esc(x.name)} · ${esc(x.date)} · ${esc(x.pour||'—')} oz · ${esc(x.abv??'—')}%<br>${esc(names.join(' / '))}</li>`;
+  }).join('');
+  return `<div class="pad stack"><section class="member stack-sm sync-card">
+    <div class="title-row"><h2>Sync</h2><button class="secondary" data-action="sync" ${state.syncing?'disabled':''}>${state.syncing?'Refreshing…':'Sync now'}</button></div>
+    <span role="status"><span id="sync-summary">${esc(statusText().text)}</span> · ${esc(state.data.user?.drinker)} · Backend v${Number(state.data.version)||'?'}</span>
+    ${state.error?`<p class="note warn">${esc(state.error)}</p>`:''}
+    ${pending?`<div class="notice">${outbox.length} waiting · ${failed.length} need review · ${extras.length} pending details
+      <ul>${outbox.map(x=>`<li>${esc(x.who)} · ${esc(x.date)} · ${esc(x.name)}</li>`).join('')}${details}</ul>
+      ${extras.length?'<p>Only one matching serving can receive missing details automatically. Your device keeps anything unresolved.</p>':''}
+      <button class="linkish" data-action="go" data-val="history">Review History</button></div>`:noteReady()}
+    <details><summary>Device & recovery</summary>
+    <p class="note">Last workbook refresh · ${state.lastSync?esc(new Date(state.lastSync).toLocaleString()):'Never'}</p>
+    <button class="linkish" data-action="export">Download device backup</button>
+    <button class="linkish" data-action="signout">Sign out</button></details>
+    </section><div id="more-links"></div></div>`;
 }
+function noteReady(){return '<span class="note">No entries waiting on this device</span>';}
 
 club.connect({openEdit,state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate});
 function render() {
+  if(!state.pickedDate)state.date=barNight();
   const st = statusText();
   $('#status').className = `status ${st.cls}`;
   $('#status-text').textContent = st.text;
@@ -1074,19 +1105,25 @@ document.addEventListener('click', (ev) => {
     }
     case 'retry-failed':
     case 'dismiss-failed': {
-      if (action==='dismiss-failed' && !confirm('Discard this unsaved entry?')) break;
+      if(action==='retry-failed'&&state.failed[Number(val)]?.recorded)return;
+      if (action==='dismiss-failed' && !confirm(state.failed[Number(val)]?.recorded?'Dismiss this notice? The recorded beer will stay in History.':'Discard this unsaved entry?')) break;
       const [f]=state.failed.splice(Number(val),1);
       if (action==='retry-failed') state.outbox.push(f);
       if (!persist()) { if(action==='retry-failed') state.outbox.pop(); state.failed.splice(Number(val),0,f); }
       else scheduleSync();
       render(); break;
     }
-    case 'sync': scheduleSync(0); break;
+    case 'sync':
+      if(!tokenFresh()||state.error||state.failed.length||state.extras.length){club.close();state.view='more';render();window.scrollTo(0,0);}
+      scheduleSync(0); break;
     case 'signout': signOut(); render(); break;
   }
 });
 
 document.addEventListener('change', (ev) => {
+  const t=ev.target;
+  if(t.id==='date'){state.date=t.value;state.pickedDate=true;}
+  if(t.id==='e-date' && state.edit)state.edit.date=t.value;
   const k = ev.target.dataset?.sort;
   if (k) { state[k] = ev.target.value; store.set(k, state[k]); render(); }
 });
@@ -1098,7 +1135,7 @@ document.addEventListener('input', (ev) => {
   if (t.id === 'second') state.second = t.value;
   if (t.id === 'q') { state.second=state.abv=''; state.rate={}; state.pour=null; state.q = t.value; state.selectedKey = null; const dv = derived(); $('#results').innerHTML = searchResults(dv); const b = $('.cta .primary'); if (b) { b.disabled = true; b.textContent = `Pick a beer${(state.who || 'Both') === 'Both' ? ' for both' : ` for ${state.who}`}`; } }
   if (t.id === 'hq') { state.histQ = t.value; $('#hist-list').innerHTML = historyRows(derived()); }
-  if (t.id === 'date') { state.date = t.value || barNight(); }
+  if (t.id === 'date') { state.date = t.value; state.pickedDate=true; }
   if (t.id === 'pour-oz') { const n = parseFloat(t.value); state.pour = Number.isFinite(n) && n > 0 ? n : null; }
   if (t.id === 'abv') state.abv = t.value;
   if (t.id === 'day-pick' && t.value) { state.day = t.value; render(); }
@@ -1109,11 +1146,32 @@ document.addEventListener('input', (ev) => {
   if (state.edit && t.id === 'e-name') state.edit.name = t.value;
 });
 
+window.addEventListener('storage',event=>{
+  if(event.key!=='mbl.queueV18'||state.syncing||storageError)return;
+  const remote=store.get('queueV18',null);
+  if(!remote||!['outbox','failed','extras'].every(k=>Array.isArray(remote[k])))return;
+  if(JSON.stringify(remote)===queueVersion)return;
+  queueVersion=JSON.stringify(remote);
+  state.outbox=remote.outbox;state.extras=remote.extras;state.failed=remote.failed;memo.key=null;
+  if(state.undo&&!remote.outbox.some(x=>state.undo.ids.includes(x.id)))state.undo=null;
+  if(document.visibilityState==='visible')scheduleSync(UNDO_MS+250);
+});
 window.addEventListener('online', () => scheduleSync(0));
 window.addEventListener('offline', render);
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleSync(500, Date.now() - state.lastSync > 5 * 60000); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleSync(500, true); });
 onAuthChange((u) => { if (u) { state.error = null; scheduleSync(0); } render(); });
-setInterval(() => { if (!state.syncing) { const s = statusText(); $('#status-text').textContent = s.text; } }, 30000);
+setInterval(()=>{
+  if(state.syncing)return;
+  const s=statusText();
+  $('#status-text').textContent=s.text;
+  $('#status').className='status '+s.cls;
+  const inline=$('#sync-summary');
+  if(inline)inline.textContent=s.text;
+  if(!tokenFresh()&&state.data&&$('#signin-banner').hidden){
+    $('#signin-banner').hidden=false;
+    renderSignInButton($('#banner-btn')).catch(()=>{});
+  }
+},30000);
 
 /* ---------- start ---------- */
 if ('serviceWorker' in navigator) {
@@ -1124,7 +1182,7 @@ if ('serviceWorker' in navigator) {
     if (hadController && !reloaded && !state.manual && !state.edit && !state.selectedKey && !storageError) { reloaded = true; location.reload(); }
   });
   navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
-    .then(reg => document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); }))
+    .then(reg => document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg?.update?.().catch(() => {}); }))
     .catch(() => {});
 }
 render();

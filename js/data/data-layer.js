@@ -36,7 +36,7 @@ export class SheetsAdapter {
   /**
    * @param {{ endpoint: string, getIdToken: (opts?: {fresh?: boolean}) => Promise<string>, timeoutMs?: number }} opts
    */
-  constructor({ endpoint, getIdToken, timeoutMs = 20000 }) {
+  constructor({ endpoint, getIdToken, timeoutMs = 45000 }) {
     this.endpoint = endpoint;
     this.getIdToken = getIdToken;
     this.timeoutMs = timeoutMs;

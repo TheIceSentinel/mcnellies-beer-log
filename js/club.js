@@ -98,20 +98,30 @@ function changes(items,previous,older){
 const report=groups=>Object.entries(groups).map(([label,list])=>`<details><summary>${esc(label)} · ${list.length}</summary>${list.map(note).join('')}</details>`).join('');
 links.push(['Data health','health'],['Monthly menus','manage'],['Backups & exports','backups']);
 pages.health=()=>{
-  const rows=allRows(),dv=derived(),items=new Set(data().menu.map(id)),seen=new Set();
-  const issues={'Missing dates':[],'Outside current menu':[],'Missing pour':[],'Missing ABV':[],'Possible same-day repeats':[]};
+  const rows=allRows(),dv=derived(),items=new Set(data().menu.map(id)),seen=new Set(),duplicates=new Map();
+  const missing=rows.filter(h=>!h.date);
   for(const h of rows){
-    const line=[h.dr,h.date,title(h)].join(' · '),sig=h.dr+h.date+id(h);
-    if(!h.date)issues['Missing dates'].push(line);
-    if(!items.has(id(h)))issues['Outside current menu'].push(line);
-    if(!h.pour)issues['Missing pour'].push(line);
-    if(!h.abv)issues['Missing ABV'].push(line);
-    if(seen.has(sig))issues['Possible same-day repeats'].push(line);
+    if(!h.date)continue;
+    const sig=h.dr+h.date+id(h);
+    if(seen.has(sig))duplicates.set(sig,{h,count:(duplicates.get(sig)?.count||1)+1});
     seen.add(sig);
   }
-  return section('Data health',note(rows.length+' entries · '+catalog().size+' catalog identities · '+state.outbox.length+' queued')+
-    note('Only confirmed name decisions join catalog identities. Older beers can be absent from this menu.')+report(issues))+
-    `<button class="secondary" data-action="go" data-val="review">Review names (${dv.review.length})</button><button class="secondary" data-action="go" data-val="repeats">Check or split repeats</button>`;
+  const details=[...duplicates.values()].map(({h,count})=>btn(h.dr+' · '+h.name+' × '+count+' · '+fmtDate(h.date),'receipt',h.date)).join('');
+  const line=h=>[h.dr,h.date,title(h)].filter(Boolean).join(' · ');
+  return section('Data health',note(rows.length+' entries · '+state.outbox.length+' waiting on this device')+
+    (missing.length?missing.map(h=>btn('Fix date · '+line(h),'fixDate',h.dr+'|'+h.row)).join(''):note('All entries have dates.'))+
+    (duplicates.size?`<h3>Same-day repeats</h3>${note('Open a visit to check servings. Only remove an entry if you know it was logged twice.')}${details}`:note('No same-day repeats.')))+
+    `<button class="secondary" data-action="go" data-val="review">Review names (${dv.review.length})</button><button class="secondary" data-action="go" data-val="repeats">Check name matches</button>`+
+    `<details><summary>Optional history details</summary>${note('These gaps do not block syncing. Older beers can be absent from the menu.')}${report({
+      'Off menu':rows.filter(h=>!items.has(id(h))).map(line),
+      'Missing pour':rows.filter(h=>!h.pour).map(line),
+      'Missing ABV':rows.filter(h=>!h.abv).map(line)
+    })}</details>`;
+};
+actions.fixDate=v=>{
+  const [dr,row]=v.split('|'),h=allRows().find(x=>x.dr===dr&&x.row===Number(row)&&!x.date);
+  if(!h)return toast('Refresh History to check this entry.');
+  state.histRefs=[[{...h,drinker:dr}]];club.close();openEdit(0);
 };
 pages.manage=()=>{
   const keys=months(),last=keys.at(-1),prev=keys.at(-2);
@@ -171,7 +181,10 @@ export const club={
     if(page){
       main.innerHTML=`<div class="pad stack club">${btn('‹ Back','back','','linkish')}${pages[page]()}</div>`;return;
     }
-    if(view==='more')main.querySelector('.pad').insertAdjacentHTML('afterbegin',`<div class="club shortcuts">${links.map(([l,p])=>nav(l,p)).join('')}</div>`);
+    if(view==='more'){
+      const group=(label,keys)=>`<section><h3 class="label">${label}</h3><div class="shortcuts">${keys.map(k=>nav(links.find(x=>x[1]===k)[0],k)).join('')}</div></section>`;
+      main.querySelector('#more-links').innerHTML=group('Discover',['browse','picks','taste'])+group('Your progress',['visits','stats','compare','goals'])+group('Manage data',['health','manage','backups']);
+    }
     if(view==='home')main.querySelector('[data-action="open-day"]').insertAdjacentHTML('afterend',homeLinks.map(f=>f()).join(''));
     for(const hook of hooks)hook(main,view,dv);
   }

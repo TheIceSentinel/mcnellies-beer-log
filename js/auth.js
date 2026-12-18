@@ -14,9 +14,11 @@ function decode(token) {
   } catch { return null; }
 }
 
+let memoryToken=null;
 function read() {
   try {
-    const token = localStorage.getItem(KEY);
+    let token=memoryToken;
+    if(!token)token=localStorage.getItem(KEY);
     const claims = token && decode(token);
     return claims ? { token, claims } : null;
   } catch { return null; }
@@ -35,11 +37,13 @@ export function tokenFresh(marginSec = 120) {
 export function onAuthChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 
 function save(token) {
+  memoryToken=token;
   try { localStorage.setItem(KEY, token); } catch { /* private mode: token lives in memory only */ }
   listeners.forEach(fn => fn(currentUser()));
 }
 
 export function signOut() {
+  memoryToken=null;
   try { localStorage.removeItem(KEY); } catch { /* ignore */ }
   if (window.google?.accounts?.id) google.accounts.id.disableAutoSelect();
   listeners.forEach(fn => fn(null));
@@ -82,6 +86,7 @@ export async function promptSilently() {
 /** For the data layer: a token that is good for at least two more minutes. */
 export async function getIdToken({ fresh = false } = {}) {
   if (!fresh && tokenFresh()) return read().token;
+  if(fresh){memoryToken=null;try{localStorage.removeItem(KEY);}catch{} listeners.forEach(fn=>fn(null));}
   promptSilently();
   throw new DataError('unauthenticated', 'Sign in again to sync');
 }

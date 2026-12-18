@@ -238,3 +238,10 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .club .meter{margin-block:6px}
 .club textarea{resize:vertical}
 .club button:disabled{opacity:.55}
+
+#more-links {display:grid;gap:20px}
+#more-links h3{margin:0 0 8px}
+.sync-card summary{cursor:pointer;padding:10px 0;color:var(--brass-hi)}
+.sync-card .secondary{width:auto;padding:9px 16px}
+.sync-card li{margin:8px 0;overflow-wrap:anywhere}
+.sync-card ul{padding-left:18px}

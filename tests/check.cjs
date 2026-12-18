@@ -1,4 +1,4 @@
-﻿const {chromium}=require('playwright-core'), fs=require('fs'), assert=require('node:assert/strict');
+const {chromium}=require('playwright-core'), fs=require('fs'), assert=require('node:assert/strict');
 (async()=>{
 const browser=await chromium.launch({channel:'chrome',headless:true});
 try{
@@ -12,6 +12,7 @@ await p.route('**/*',async route=>{
  const u=new URL(route.request().url());
  if(u.hostname==='script.google.com'){
  const b=route.request().postDataJSON(); calls.push(b);
+ if(b.action==='edit')for(const c of b.changes)Object.assign(data.history[c.drinker].find(x=>x.row===c.row),c.set);
  if(reject && b.action==='log')return route.fulfill({json:{ok:false,error:'bad_request',message:'Check name'}});return route.fulfill({json:b.action==='bootstrap'?data:{ok:true,results:b.entries?.map(x=>({id:x.id,status:'saved'}))}})}
  if(u.hostname!=='localhost')return route.abort();
  const path='.'+u.pathname;
