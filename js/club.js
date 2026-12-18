@@ -185,7 +185,7 @@ export const club={
       const group=(label,keys)=>`<section><h3 class="label">${label}</h3><div class="shortcuts">${keys.map(k=>nav(links.find(x=>x[1]===k)[0],k)).join('')}</div></section>`;
       main.querySelector('#more-links').innerHTML=group('Discover',['browse','picks','taste'])+group('Your progress',['visits','stats','compare','goals'])+group('Manage data',['health','manage','backups']);
     }
-    if(view==='home')main.querySelector('[data-action="open-day"]').insertAdjacentHTML('afterend',homeLinks.map(f=>f()).join(''));
+    if(view==='home')main.querySelector('.members').insertAdjacentHTML('afterend',homeLinks.map(f=>f()).join(''));
     for(const hook of hooks)hook(main,view,dv);
   }
 };
@@ -534,10 +534,10 @@ hooks.push((main,view)=>{
     const rows=pricedRows().filter(h=>h.date===day);
     if(rows.length){
       const b=bill(rows.map(h=>h.amount));
-      main.querySelector('.day-nav').insertAdjacentHTML('afterend',btn('Review visit & bill · '+(b.missing===rows.length?'Add prices':money(b.subtotal)+(b.missing?' known':'')),'receipt',day));
+      main.querySelector('.night-details').insertAdjacentHTML('beforebegin',btn('Review visit & bill · '+(b.missing===rows.length?'Add prices':money(b.subtotal)+(b.missing?' known':'')),'receipt',day));
     }
   }
-  if(view==='history')main.querySelector('.pad')?.insertAdjacentHTML('afterbegin',`<div class="shortcuts">${nav('Visits & spending','visits')}${nav('Statistics','stats')}</div>`);
+  if(view==='history')main.querySelector('.pad')?.insertAdjacentHTML('afterbegin',`<button class="secondary" data-action="open-day">Tonight · Current visit ›</button><div class="shortcuts">${nav('Visits & spending','visits')}${nav('Statistics','stats')}</div>`);
 });
 links.unshift(['Visits & spending','visits'],['Statistics','stats'],['James vs. Rachel','compare'],['Milestones','goals']);
 pages.visits=()=>{

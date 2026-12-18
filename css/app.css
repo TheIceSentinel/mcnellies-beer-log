@@ -245,3 +245,44 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .sync-card .secondary{width:auto;padding:9px 16px}
 .sync-card li{margin:8px 0;overflow-wrap:anywhere}
 .sync-card ul{padding-left:18px}
+
+.night-card{display:grid;gap:12px;text-align:left;background:linear-gradient(118deg,#234933,#183526);border:1px solid #769670;border-radius:22px;padding:18px;color:var(--ink);width:100%;cursor:pointer}
+.night-title,.night-counts,.night-counts>span{display:flex;align-items:center;gap:10px}
+.night-title{font:700 26px var(--serif)}
+.night-title svg{width:24px;height:24px;fill:var(--brass-hi)}
+.night-title small,.night-caption{font:500 14px/1.4 system-ui;color:var(--ink)}
+.night-title small{margin-left:auto}
+.night-title>span{color:var(--brass-hi)}
+.night-counts>span{flex:1;justify-content:space-between;border-radius:12px;background:#122e20;padding:10px 14px;font-size:15px}
+.night-counts b{color:var(--brass-hi);font-size:20px}
+.night-card.compact{padding:10px 16px;gap:4px}
+.compact .night-title{font-size:21px}
+.compact .night-counts>span{background:none;padding:0;justify-content:flex-start;font-size:14px}
+.compact .night-counts b{font-size:15px}
+.home-board .tiers{border-radius:16px}
+.home-board .tier-sub,.home-board .tier-top{font-size:14px}
+.night-page .day-nav{grid-template-columns:48px minmax(0,1fr) 48px}
+.night-page .day-nav button{font-size:24px;padding:0}
+.night-page .day-nav input{width:100%;font-size:16px}
+.visit-person .row-btn{width:100%;text-align:left}
+.visit-person h3{margin:0}
+.visit-person .title-row{margin-bottom:8px}
+.night-details summary{cursor:pointer;color:var(--brass-hi);padding:14px 0}
+.nav a[aria-current=page]:not([data-val=log]){background:#2d513c;border-radius:18px;color:#ffe2a9}
+.seg button,.chip,.linkish,.round,.pill,.primary,.secondary,.detail-name,.row-btn,.day-nav input,.club summary,.status,.nav a{min-height:48px}
+.round{width:48px}
+.nav a,.linkish,.seg button,.chip{min-width:48px}
+.seg{grid-auto-flow:row;grid-template-columns:repeat(auto-fit,minmax(48px,1fr))}
+.seg button{font-size:14px;padding:0 2px}
+.rate-seg button{font-size:21px}
+@media(max-width:350px){.rate-seg{grid-template-columns:repeat(3,1fr)}.night-card{padding:14px}.night-title{font-size:22px}.night-counts>span{padding:8px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+
+.night-page .day-nav input{border:1px solid #66816c;border-radius:12px;background:var(--surface);color:var(--ink);padding:0 12px;font:inherit}
+.night-page .meta,.night-page .note{font-size:14px;line-height:1.5}
+.night-page .beer{text-decoration:none}
+.night-page .visit-person .row-btn>span:last-child{font-size:24px;color:var(--brass-hi)}
+.night-page .visit-person .row-btn:last-child{border:0;padding-bottom:0}
+.nav a[aria-current=page]{font-weight:700}
+@media(max-width:365px){.seg[aria-label="ntWho"]{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:380px){.rate-seg{grid-template-columns:repeat(3,1fr)}}

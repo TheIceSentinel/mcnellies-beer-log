@@ -269,6 +269,12 @@ function logSelected() {
   const day = $('#date')?.value ?? state.date;
   state.date=day;
   const dvNow = derived();
+  const existing=targetsOf(who).filter(dr=>dvNow.history[dr].some(h=>h.date===day && club.identity(h)===club.identity({name,brewery})));
+  if(existing.length){
+    const remaining=targetsOf(who).filter(dr=>!existing.includes(dr));
+    if(remaining.length){if(remaining[0]===drinkers()[1]&&state.second!=='')state.pour=Number(state.second);state.second='';state.who=remaining[0];render();return toast('Already logged for '+existing.join(' & ')+'. Review and tap Log for '+remaining[0]+' only.');}
+    return toast('Already logged for '+existing.join(' & ')+' on '+fmtDate(day)+'. Check History before trying again.');
+  }
   const over = targetsOf(who).filter(dr => dvNow.history[dr].filter(h => h.date === day).length >= SESSION_CAP);
   if (over.length && state.capOk !== `${day}|${who}|${state.selectedKey || name}`) {
     state.capOk = `${day}|${who}|${state.selectedKey || name}`;
@@ -279,8 +285,6 @@ function logSelected() {
   if (!state.date || day < '2021-01-01' || day > today() || brewery.length>120 || name.length>160 || (pour !== '' && !(pour >= 1 && pour <= 40)) ||
       (abv !== '' && !(abv >= 0 && abv <= 20)) || document.querySelector('#main input:invalid'))
     return toast('Check name lengths, date, pour (1–40 oz) and ABV (0–20%).');
-  if (targetsOf(who).some(dr => dvNow.history[dr].some(h => sameBeer(h,entry))) &&
-      !confirm('Already logged for this date. Add another serving?')) return;
   const entries = who === 'Both' && state.second !== ''
     ? drinkers().map((dr,i) => ({...entry,who:dr,id:newEntryId(),pour:i ? Number(state.second) : pour}))
     : [entry];
@@ -454,20 +458,21 @@ function dayEntries(dv, day) {
   return drinkers().map(dr => {
     const rows = dv.history[dr].filter(h => h.date === day).map(h => {
       const item = menuItemFor(state.data.menu, h.brewery, h.name);
-      return { ...h, item, ...rowStd(h, item) };
+      return { ...h, item, ...rowStd(h, item), original:h };
     });
     const known = rows.filter(r => r.std != null);
     return { dr, rows, std: known.reduce((a, r) => a + r.std, 0), unknown: rows.length - known.length };
   });
 }
 
-function tonightCard(dv) {
-  const t = dayEntries(dv, barNight());
-  const n = t.reduce((a, x) => a + x.rows.length, 0);
-  const summary = t.map(x => `${x.dr} ${x.rows.length}/${SESSION_CAP}${x.rows.length ? ` · ${x.std.toFixed(1)} std${x.unknown ? '+' : ''}` : ''}`).join('   ');
-  return `<button type="button" class="linkcard" data-action="open-day" data-val="">
-    <span class="lc-text"><span class="lc-title">Tonight${n ? '' : ': nothing logged yet'}</span><span class="lc-sub">${esc(summary)}</span></span>
-    <span class="lc-go">View<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></span>
+function tonightCard(dv, compact=false) {
+  const t=dayEntries(dv,barNight());
+  const total=t.reduce((n,x)=>n+x.rows.length,0);
+  const waiting=t.some(x=>x.rows.some(r=>r.pending));
+  return `<button class="night-card ${compact?'compact':''}" data-action="open-day">
+    <span class="night-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z"/></svg>Tonight <small>${esc(fmtDate(barNight()).replace(/, \d{4}$/,''))}</small><span aria-hidden="true">›</span></span>
+    <span class="night-counts">${t.map(x=>`<span>${esc(x.dr)} <b>${x.rows.length}</b></span>`).join('')}</span>
+    ${compact?'':`<span class="night-caption">${waiting?'Waiting to sync · ':''}${total?'Review entries & bill':'No entries yet · View visit'}</span>`}
   </button>`;
 }
 
@@ -491,22 +496,30 @@ function viewDay(dv) {
     if (r.held) bits.push('pour saved on this phone');
     return bits.join(' · ');
   };
-  return `<div class="pad stack">
-    <div class="title-row"><h2>${isTonight ? 'Tonight' : esc(fmtDate(day))}</h2><button type="button" class="linkish" data-action="go" data-val="log">Back to log</button></div>
+  state.nightRefs=[];
+  return `<div class="pad stack night-page">
+    <div class="title-row"><h2>${isTonight?'Tonight':'Past visit'}</h2>
+    ${isTonight?'<button class="linkish" data-action="go" data-val="history">History</button>':'<button class="linkish" data-action="open-day">Return to Tonight</button>'}</div>
     <div class="day-nav">
-      <button type="button" class="secondary" data-action="open-day" data-val="${esc(earlier || '')}" ${earlier ? '' : 'disabled'} aria-label="Earlier day with beers">‹ ${earlier ? esc(fmtDate(earlier).replace(/, \d{4}$/, '')) : 'Earlier'}</button>
-      <label class="sr" for="day-pick">Pick a day</label><input id="day-pick" type="date" value="${esc(day)}" max="${night}">
-      <button type="button" class="secondary" data-action="open-day" data-val="${esc(later || '')}" ${later ? '' : 'disabled'} aria-label="Later day with beers">${later ? esc(later === night ? 'Tonight' : fmtDate(later).replace(/, \d{4}$/, '')) : 'Later'} ›</button>
+      <button class="secondary" data-action="open-day" data-val="${esc(earlier||'')}" ${earlier?'':'disabled'} aria-label="Previous visit">‹</button>
+      <input aria-label="Visit date" id="day-pick" type="date" value="${esc(day)}" max="${night}">
+      <button class="secondary" data-action="open-day" data-val="${esc(later||'')}" ${isTonight?'disabled':''} aria-label="Next visit or Tonight">›</button>
     </div>
-    <p class="lede">${esc(fmtDate(day, true))}.${isTonight ? ' Anything logged before 4 a.m. counts toward the night before.' : ''}</p>
-    ${t.map(x => `
-      <h3 class="group">${esc(x.dr)} · ${x.rows.length} of ${SESSION_CAP} · ${x.std.toFixed(1)} standard drinks${x.unknown ? ` + ${x.unknown} missing a pour or ABV` : ''}</h3>
-      ${x.rows.length ? `<ul class="rows">${x.rows.map(r => `<li class="row">
-        <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${detail(r)}</span></div>
-        ${r.rating ? `<span class="rate-show" title="${esc(ratingLabel(r.rating))}">${ratingEmoji(r.rating)}</span>` : ''}
-        <span class="std">${r.std == null ? '?' : r.std.toFixed(1)}</span>
-        ${r.pending ? '<span class="badge warn">Waiting</span>' : ''}</li>`).join('')}</ul>` : '<p class="empty">Nothing logged.</p>'}`).join('')}
-    <p class="lede small">A US standard drink is 0.6 fl oz of pure alcohol, so a 16 oz pour at 5% is 1.3. Pours come from what you logged, then the menu, then a standard assumption (“~”): 16 oz for a draft pint, 10 oz for McNellie’s small traditional glassware. Fix a row in History to add a missing pour or ABV.</p>
+    ${isTonight?'<button class="primary" data-action="night-log">＋ Log a beer</button>':''}
+    ${t.map(x=>`<section class="member visit-person">
+      <div class="title-row"><h3>${esc(x.dr)}</h3><span class="meta">${x.rows.length} logged</span></div>
+      ${x.rows.length?x.rows.map(r=>{
+        const i=state.nightRefs.push([{...r.original,drinker:x.dr}])-1;
+        return `<button type="button" class="row row-btn" data-action="night-edit" data-val="${i}">
+          <span class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${detail(r)}</span>
+          <span class="meta">${r.pending?'Waiting to sync · ':''}${r.rating?esc(ratingLabel(r.rating)):'Tap to rate'}</span></span>
+          <span aria-hidden="true">›</span></button>`;
+      }).join(''):'<span class="meta">Nothing logged yet</span>'}
+    </section>`).join('')}
+    <details class="night-details"><summary>Visit timing &amp; standard drink estimates</summary>
+    <p>Before 4 a.m., entries count toward the previous evening.</p>
+    ${t.map(x=>`<p>${esc(x.dr)} · ${x.std.toFixed(1)} estimated standard drinks${x.unknown?' · '+x.unknown+' missing details':''}</p>`).join('')}
+    <p class="note">Estimates use the saved pour or menu size. A ~ marks an assumed size. One US standard drink contains 0.6 fl oz of pure alcohol.</p></details>
   </div>`;
 }
 
@@ -536,6 +549,7 @@ function pickBeer() {
 
 /* ---------- fix or delete ---------- */
 function openEdit(i) {
+  state.fromNight=false;
   const refs = state.histRefs?.[i];
   if (!refs) return;
   const f = refs[0];
@@ -624,7 +638,7 @@ async function deleteEdit() {
     await runChange('delete', saved.map(r => ({ drinker: r.drinker, row: r.row, expect: { date: r.date, brewery: r.brewery, name: r.name } })), 'Deleted. The old row is kept in the _Log tab.');
   } else {
     toast('Removed before it synced');
-    state.edit = null; state.editConfirm = false; state.view = 'history'; render();
+    state.edit = null; state.editConfirm = false; state.view = state.fromNight?'tonight':'history'; render();
   }
 }
 
@@ -633,7 +647,7 @@ async function runChange(mode, changes, doneText) {
   try {
     await (mode === 'edit' ? api.editEntries(changes) : api.deleteEntries(changes));
     toast(doneText);
-    state.edit = null; state.editConfirm = false; state.view = 'history';
+    state.edit = null; state.editConfirm = false; state.view = state.fromNight?'tonight':'history';
   } catch (err) {
     toast(err.code === 'conflict' ? 'The sheet changed since this loaded. Refreshed, try again.'
       : err.code === 'network' ? 'Save unconfirmed. Sync and check History before retrying.'
@@ -696,10 +710,8 @@ function viewLog(dv) {
   const who = state.who || 'Both';
   const sel = selectedListing();
   const label = state.manual ? 'Log it' : sel ? `Log ${sel.name}` : 'Pick a beer';
-  return `${tierStrip(dv)}
-  <div class="pad stack">
-    ${specialsBlock(dv)}
-    ${tonightCard(dv)}
+  return `<div class="pad stack">
+    ${tonightCard(dv,true)}
     <section class="stack-sm"><span class="label">Who’s drinking</span>${whoToggle('who', who, [...drinkers(), 'Both'])}</section>
     ${state.manual ? `
       <section class="stack-sm">
@@ -973,10 +985,10 @@ function home(dv) {
       <p>${fresh} new to you</p><span class="meta">Most liked style</span><p>${esc(favorite || 'No rated matches yet')}</p>
       <button class="linkish" data-action="fresh" data-val="${esc(dr)}">Browse beers →</button></article>`;
   }).join('');
-  return `<div class="pad stack"><span class="label">Centennial Club</span><h2>Your progress</h2>
-    ${tierStrip(dv)}<div class="members">${cards}</div>
+  return `<div class="pad stack home-board">
+    ${tonightCard(dv)}
     <button class="primary" data-action="go" data-val="log">＋ Log a beer</button>
-    <button class="secondary" data-action="open-day">Tonight’s visit</button>
+    <h2>Your progress</h2>${tierStrip(dv)}<div class="members">${cards}</div>
     ${state.failed.length || state.extras.length || state.outbox.length ? '<button class="notice" data-action="go" data-val="more">Review pending saves →</button>' : ''}
     ${specialsBlock(dv)}</div>`;
 }
@@ -1027,7 +1039,7 @@ function render() {
   const dv = derived();
   const view = ['home','more','log', 'nottried', 'history', 'review', 'repeats', 'tonight', 'edit'].includes(state.view) ? state.view : 'log';
   if (view === 'edit' && !state.edit) { state.view = 'history'; return render(); }
-  document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' || view === 'edit' ? 'history' : view === 'tonight' ? 'log' : view) ? 'page' : 'false'));
+  document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' || view === 'edit' ? 'history' : view === 'tonight' ? (state.day?'history':'home') : view) ? 'page' : 'false'));
   const active = document.activeElement?.id;
   main.innerHTML = view === 'home' ? home(dv) : view === 'more' ? moreView(dv) : view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewDay(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
   club.decorate(main,view,dv);
@@ -1064,6 +1076,10 @@ document.addEventListener('click', (ev) => {
       const cur = new Set(state[k][fid] || []); cur.has(val) ? cur.delete(val) : cur.add(val);
       state[k] = { ...state[k], [fid]: [...cur] }; store.set(k, state[k]); state.histLimit = 120; render(); break; }
     case 'pour': { const oz = Number(val); state.pour = state.pour === oz ? null : oz; render(); break; }
+    case 'night-log':
+      state.date=barNight();state.pickedDate=false;state.view='log';store.set('view','log');window.scrollTo(0,0);render();break;
+    case 'night-edit':
+      state.histRefs=state.nightRefs;openEdit(Number(val));state.fromNight=true;break;
     case 'open-day': club.close(); state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
     case 'pick':
       state.rate={}; state.second='';
@@ -1092,7 +1108,7 @@ document.addEventListener('click', (ev) => {
       const r = state.edit.refs.find(x => x.drinker === key); if (r) r.on = !r.on; state.editConfirm = false; render(); break; }
     case 'edit-save': saveEdit(); break;
     case 'edit-delete': deleteEdit(); break;
-    case 'edit-cancel': state.edit = null; state.editConfirm = false; state.view = 'history'; render(); break;
+    case 'edit-cancel': state.edit = null; state.editConfirm = false; state.view = state.fromNight?'tonight':'history'; render(); break;
     case 'fix-failed': {
       const f = state.failed[Number(val)];
       const brewery = prompt('Brewery', f.brewery)?.trim();
@@ -1138,7 +1154,7 @@ document.addEventListener('input', (ev) => {
   if (t.id === 'date') { state.date = t.value; state.pickedDate=true; }
   if (t.id === 'pour-oz') { const n = parseFloat(t.value); state.pour = Number.isFinite(n) && n > 0 ? n : null; }
   if (t.id === 'abv') state.abv = t.value;
-  if (t.id === 'day-pick' && t.value) { state.day = t.value; render(); }
+  if (t.id === 'day-pick' && t.value) { state.day = t.value===barNight()?null:t.value; render(); }
   if (state.edit && t.id === 'e-pour') state.edit.pour = t.value;
   if (state.edit && t.id === 'e-abv') state.edit.abv = t.value;
   if (state.edit && t.id === 'e-date') state.edit.date = t.value;
