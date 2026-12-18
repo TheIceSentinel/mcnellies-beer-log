@@ -391,7 +391,7 @@ function searchResults(dv) {
       <span class="meta">${itemMeta(m)}</span>
       <span class="badges">${m.isNew ? '<span class="badge new">NEW</span>' : ''}${newnessBadge(m, dv, who)}</span>
       ${had.length ? `<span class="note">${esc(had.join(' · '))}</span>` : ''}
-    </button>`;
+    </button>${sel?`<button type="button" class="linkish" data-club="beer" data-v="${esc(club.identity(m))}">Beer details ↗</button>`:''}`;
   }).join('');
 }
 
@@ -736,7 +736,7 @@ function notTriedRows(dv) {
     <ul class="rows">${list.map(m => `
       <li class="row">
         <div class="row-main">
-          <span class="beer">${esc(m.name)}${m.isNew ? ' <span class="badge new">NEW</span>' : ''}</span>
+          <button type="button" class="beer detail-name" data-club="beer" data-v="${esc(club.identity(m))}">${esc(m.name)}</button>${m.isNew ? ' <span class="badge new">NEW</span>' : ''}
           <span class="meta">${esc(m.brewery)}${m.abv ? ` · ${esc(m.abv)}%` : ''}${m.volumeOz ? ` · ${esc(parseFloat(m.volumeOz))} oz` : ''}${m.price ? ` · ${esc(m.price)}` : ''}${sorted ? ` · ${esc(flavorFamily(m) || m.section)}` : ''}</span>
         </div>
         <div class="row-who">${cell(a, m)}${cell(b, m)}</div>
@@ -850,7 +850,7 @@ function historyRows(dv) {
       <div class="row-main"><span class="beer">${esc(r.name)}</span><span class="meta">${esc(r.brewery)}${r.pour ? ' · '+esc(r.pour)+' oz' : ''}${r.abv !== '' && r.abv != null ? ' · '+esc(r.abv)+'%' : ''}${r.held ? ' · Details pending' : ''}</span></div>
       ${ratingsCell(r.refs)}
       ${r.pending ? '<span class="badge warn">Waiting to sync</span>' : '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>'}
-    </button></li>`;
+    </button><button class="linkish details-link" data-club="beer" data-v="${esc(club.identity(r))}">Beer details ↗</button></li>`;
   }
   html += '</ul>';
   if (total > rows.length) html += `<button type="button" class="secondary" data-action="more">Show more</button>`;

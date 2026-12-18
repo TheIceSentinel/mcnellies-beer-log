@@ -40,4 +40,19 @@ for(const width of [320,390,1240]){
 }
 console.log('4A PASS archive, health, exports, menu validation and mobile layouts');
 
+const fld=f=>p.locator('[data-draft="'+f+'"]');
+await nav('more');await feature('browse');await fld('query').fill('Ale 3 under $7');
+assert.equal(await p.locator('#catalog-rows button').count(),1);
+await option('beer');const external=p.locator('a[href*="untappd"]');
+assert.match(await external.getAttribute('href'),/search\?q=Test%20Ale%203/);
+await option('list');await p.waitForSelector('[data-club=list][aria-pressed=true]');
+await p.getByText('Shared beer details').click();await fld('url').fill('https://untappd.com/b/test-ale/1234');await option('meta');
+await p.waitForSelector('a[href$="/1234"]');
+await option('back');assert.equal(await fld('query').inputValue(),'Ale 3 under $7');
+await fld('list').selectOption('Want to try');assert.equal(await p.locator('#catalog-rows button').count(),1);
+await nav('history');await p.locator('.details-link').first().click();await p.waitForSelector('.club h2');
+const checks=await p.evaluate(async()=>{const {untappd,near}=await import('./js/club.js');return [near('sample','samble'),untappd({name:'A & B',brewery:'X'},'https://untappd.com.evil/b/x/1')]});
+assert.deepEqual(checks,[true,'https://untappd.com/search?q=X%20A%20%26%20B']);
+console.log('4B PASS search, member lists, navigation, direct and fallback Untappd links, unsafe link rejection');
+
 assert.equal(errors.length,0);}finally{await browser.close()}})().catch(e=>{console.error(e);process.exitCode=1});

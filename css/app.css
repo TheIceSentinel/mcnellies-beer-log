@@ -224,3 +224,7 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .club .active{border-color:var(--brass);color:var(--brass-hi);background:var(--surface)}
 .club .chip{padding:9px 12px}
 @media print{header,nav,.club button{display:none!important}body,.club .note{background:white;color:black}}
+
+.detail-name {background:none;border:0;padding:4px 0;color:var(--ink);text-align:left;text-decoration:underline;text-decoration-color:var(--brass);text-underline-offset:4px}
+.details-link{margin-left:48px;font-size:14px}
+.club .chips{flex-wrap:wrap}

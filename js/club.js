@@ -1,4 +1,4 @@
-﻿import {menuKey,normalize,distinctBeerCount} from './lib/challenge.js';
+import {menuKey,normalize,distinctBeerCount} from './lib/challenge.js';
 import {flavorFamily,isNonAlcoholic} from './lib/extras.js';
 import {origin} from './lib/filters.js';
 import {ratingLabel} from './lib/ratings.js';
@@ -133,6 +133,7 @@ actions.csv=()=>download('history.csv',['Member,Date,Brewery,Beer,Rating,Oz,ABV'
 actions.print=()=>{open('print');window.print();};
 pages.print=()=>allRows().sort((a,b)=>a.date.localeCompare(b.date)).map(h=>note([h.date,h.dr,title(h),ratingLabel(h.rating)].join(' · '))).join('');
 export const club={
+  identity:id,
   close(){page='';draft={};preview=null;},
   connect(ctx){
     ({state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate}=ctx);
@@ -166,3 +167,127 @@ export const club={
 };
 actions.back=()=>open('');
 export {parseMenu,changes,price};
+
+
+/* 4B — Discovery. Catalog IDs follow confirmed aliases across menu editions. */
+const listKinds=['Want to try','Favorites','Try again','Avoid'];
+const onMenu=m=>data().menu.find(x=>id(x)===id(m));
+const listKey=(p,m)=>'list:'+p+':'+id(m);
+const hasList=(p,m,l)=>read(listKey(p,m))[l]===true;
+const meta=m=>read('meta:'+id(m));
+const urls=/^https:\/\/untappd\.com\/b\/(?:[a-z0-9_-]+\/)?[0-9]+\/?$/i;
+const untappd=(m,url)=>urls.test(url)?url:'https://untappd.com/search?q='+encodeURIComponent([m.brewery,m.name].join(' '));
+const historyFor=(m,dr)=>allRows().filter(h=>id(m)===id(h)&&(!dr||dr===h.dr)).sort((a,b)=>b.date.localeCompare(a.date));
+const detailButton=(m,subtitle='')=>`<button type="button" class="entry" data-club="beer" data-v="${esc(id(m))}"><strong>${esc(m.name)} ↗</strong><small>${esc([m.brewery,flavorFamily(m),subtitle].filter(Boolean).join(' · '))}</small></button>`;
+const toggle=(label,action,v,active)=>`<button class="chip ${active?'active':''}" aria-pressed="${!!active}" data-club="${action}" data-v="${esc(v)}">${esc(label)}</button>`;
+const activeMonth=()=>months().at(-1);
+function badge(m){
+  const ts=months(),t=ts.at(-2);
+  if(!t)return m.isNew?'New this month':'';
+  const old=menus()[t].find(x=>id(x)===id(m));
+  if(!old)return ts.slice(0,-2).some(x=>menus()[x].some(y=>id(y)===id(m)))?'Returning':'New';
+  return price(m.price)!=null&&price(old.price)>price(m.price)?'Price drop':'';
+}
+function near(w,s){
+  if(s.includes(w))return true;
+  if(w.length<5||Math.abs(w.length-s.length)>1)return false;
+  let a=0,b=0,miss=0;
+  while(a<w.length&&b<s.length){
+    if(w[a]===s[b]){a++;b++;continue;}
+    if(++miss>1)return false;
+    if(w.length>=s.length)a++;
+    if(w.length<=s.length)b++;
+  }
+  return miss+w.length-a+s.length-b<=1;
+}
+function matches(m,q,person=user()){
+  let query=String(q||'').toLowerCase();
+  const limit=query.match(/\bunder\s*(\$?)\s*(\d+(?:\.\d+)?)\s*(%?)/);
+  if(limit){
+    const num=limit[3]?parseFloat(m.abv):price(m.price);
+    if(num==null||!(num<Number(limit[2])))return false;
+    query=query.replace(limit[0],' ');
+  }
+  const place=origin(m.origin);
+  const text=normalize([m.name,m.brewery,m.listing,m.style,flavorFamily(m),m.section,place.country,place.state,m.notes,meta(m).tags,meta(m).style].join(' '));
+  const tokens=text.split(' ');
+  const tried=dr=>derived().tried[dr]?.has(m.key);
+  if(query.includes('new this month')){if(!m.isNew&&badge(m)!=='New')return false;query=query.replace('new this month','');}
+  if(query.includes('new to both')){if(members().some(tried))return false;query=query.replace('new to both','');}
+  for(const dr of members()){
+    for(const term of ['loved','liked',"hasn't tried",'not tried']){
+      const phrase=dr.toLowerCase()+' '+term;
+      if(query.includes(phrase)){
+        if(term.endsWith('tried')?tried(dr):!historyFor(m,dr).some(h=>h.rating===(term==='liked'?'like':'love')))return false;
+        query=query.replace(phrase,'');
+      }
+    }
+  }
+  if(query.includes('not tried')){if(tried(person))return false;query=query.replace('not tried','');}
+  if(query.includes('favorites')){if(!hasList(person,m,'Favorites'))return false;query=query.replace('favorites','');}
+  return normalize(query.replace('on tap','draught')).split(' ').filter(Boolean).every(w=>tokens.some(s=>near(w,s)));
+}
+let browseDraft={},browseScroll=0;
+function browseRows(){
+  const person=draft.reader||user(),all=catalog(),available=new Map(data().menu.map(m=>[id(m),m]));
+  const list=draft.list||'Current menu',q=draft.query||'';
+  const results=[...all].filter(([k,m])=>(list==='Entire catalog'||(list==='Current menu'?available.has(k):list==='Shared wishlist'?hasList('Both',m,'Want to try'):hasList(person,m,list)))&&matches(m,q,person));
+  return note(results.length+' matching beers')+results.slice(0,draft.limit||50).map(([k,m])=>detailButton(m,available.has(k)?[m.price,badge(m)].filter(Boolean).join(' · '):'Off menu')).join('')+
+    (results.length>(draft.limit||50)?btn('Show more','extend'):'');
+}
+links.unshift(['Beer catalog & lists','browse']);
+pages.browse=()=>`<h2>Explore beers</h2>${field('query','Search the catalog','','search','placeholder="e.g. Belgian under $8"')}<div class="shortcuts">${select('reader','Member',members(),user())}${select('list','Collection',['Current menu','Entire catalog',...listKinds,'Shared wishlist'],'Current menu')}</div>
+  <div class="chips">${btn('Save search','saveSearch','','chip')}${(read('filter:'+user()).queries||[]).map((x,i)=>btn(x.name,'loadSearch',i,'chip')).join('')}</div>
+  <div id="catalog-rows">${browseRows()}</div>`;
+document.addEventListener('input',e=>{
+  if(e.target.dataset.draft==='query'){
+    draft.query=e.target.value;draft.limit=50;document.querySelector('#catalog-rows').innerHTML=browseRows();
+  }
+});
+actions.extend=()=>{draft.limit=(draft.limit||50)+50;render();};
+actions.saveSearch=async()=>{
+  const name=prompt('Name this search')?.trim().slice(0,45);if(!name)return;
+  const k='filter:'+user(),queries=(read(k).queries||[]).filter(x=>x.name!==name);
+  const values={...draft};queries.unshift({name,values});await save(k,{queries:queries.slice(0,8)});draft=values;render();
+};
+actions.loadSearch=i=>{draft={...read('filter:'+user()).queries[i].values};render();};
+actions.beer=k=>{returnPage=page;browseDraft={...draft};browseScroll=scrollY;selected=k;who=user();open('detail');};
+actions.back=()=>{
+  if(page==='detail'){page=returnPage;draft=browseDraft;render();window.scrollTo(0,browseScroll);}
+  else open('');
+};
+const extensions=[];
+pages.detail=()=>{
+  const m=catalog().get(selected);if(!m)return note('This identity changed. Reopen the beer catalog.');
+  const current=onMenu(m),info=meta(m),place=origin(m.origin);
+  const editions=months().flatMap(t=>menus()[t].filter(x=>id(x)===selected).map(x=>[t,x]));
+  const format=x=>[x.section,x.volumeOz?x.volumeOz+' oz':'',x.abv?String(x.abv).replace('%','')+'% ABV':'',x.price].filter(Boolean).join(' · ');
+  return `<span class="label">${esc(m.brewery)}</span><h2>${esc(m.name)}</h2>
+  ${note([flavorFamily(m),place.state,place.country,info.style].filter(Boolean).join(' · '))}
+  ${current?section(activeMonth()||'Current menu',note(format(current))+note(current.notes||current.listing||'')+
+    (info.unavailable?note('Marked unavailable'):`<button class="primary" data-action="quicklog" data-key="${esc(current.key)}">Log this beer</button>`)):note('Not on the current menu.')}
+  <a href="${esc(untappd(m,info.url))}" target="_blank" rel="noopener noreferrer">${urls.test(info.url)?'View beer on Untappd':'Search Untappd for this beer'} ↗</a>
+  ${section('Collections',`<div class="chips">${members().map(p=>toggle(p,'reader',p,who===p)).join('')}</div>
+    <div class="chips">${listKinds.map(l=>toggle(l,'list',l,hasList(who,m,l))).join('')}${toggle('Shared wishlist','list','Both',hasList('Both',m,'Want to try'))}</div>`)}
+  ${section('Your history',members().map(p=>note(p+' · '+(historyFor(m,p).map(h=>h.date+' · '+ratingLabel(h.rating)).join(' / ')||'Not yet recorded'))).join(''))}
+  ${extensions.map(f=>f(m)).join('')}
+  <details><summary>Menu history · ${editions.length}</summary>${editions.map(([t,x])=>note(t+' · '+format(x))).join('')}</details>
+  <details><summary>Shared beer details</summary><div class="stack-sm">${note('Member-supplied details. Confirm the beer on Untappd before saving a link.')}
+  ${field('style','Specific style',info.style)}${field('tags','Flavor tags, comma separated',info.tags)}${field('url','Untappd beer URL',info.url,'url')}
+  ${select('stock','Availability',['Available','Unavailable'],info.unavailable?'Unavailable':'Available')}${btn('Save details','meta')}</div></details>`;
+};
+actions.reader=p=>{who=p;draft={};render();};
+actions.list=async l=>{
+  const m=catalog().get(selected),p=l==='Both'?'Both':who,kind=l==='Both'?'Want to try':l,k=listKey(p,m);
+  await save(k,{...read(k),[kind]:!hasList(p,m,kind)});
+};
+actions.meta=async()=>{
+  const k='meta:'+selected,v=read(k),url=(draft.url??v.url??'').trim();
+  if(url&&!urls.test(url))throw Error('Use a complete https://untappd.com/b/…/123 URL.');
+  await save(k,{url,style:draft.style??v.style,tags:draft.tags??v.tags,unavailable:(draft.stock??(v.unavailable?'Unavailable':'Available'))==='Unavailable'});
+};
+hooks.push((main,view)=>{
+  if(view==='nottried') main.querySelector('.title-row').insertAdjacentHTML('afterend',nav('Search, favorites & wishlists','browse'));
+});
+homeLinks.push(()=>`<div class="club shortcuts">${nav('Browse & save','browse')}${nav('Menu updates','manage')}</div>`);
+export {near,untappd};
