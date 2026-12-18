@@ -117,7 +117,7 @@ pages.manage=()=>{
 };
 pages.backups=()=>section('Recovery points',note('A full copy is made on the first sync after changes each day and before menu activation. Only the workbook owner can open private Drive copies.')+
   (db().warning?note(db().warning):'')+btn('Create workbook backup','backup')+
-  (db().backups||[]).map(([date,why,file])=>`<a target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(file)}/edit">${esc(String(date).slice(0,19))} · ${esc(why)}</a>`).join(''))+
+  (db().backups||[]).map(([date,why,file])=>`<a target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(file)}/edit">${esc(String(date).includes('T')?new Date(date).toLocaleString('en-US',{timeZone:'America/Chicago'}):date)} · ${esc(why)}</a>`).join(''))+
   section('Export your data',btn('Complete app data · JSON','json')+btn('History · CSV','csv')+btn('Print history','print')+note('Recover from a copy in Sheets after backing up the current workbook. Keep device queues until sync completes.'));
 actions.page=open;
 actions.cancelImport=()=>{preview=null;render();};
@@ -134,6 +134,7 @@ actions.print=()=>{open('print');window.print();};
 pages.print=()=>allRows().sort((a,b)=>a.date.localeCompare(b.date)).map(h=>note([h.date,h.dr,title(h),ratingLabel(h.rating)].join(' · '))).join('');
 export const club={
   identity:id,
+  recommend(){open('picks');draft.member=state.who||user();render();},
   close(){page='';draft={};preview=null;},
   connect(ctx){
     ({state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate}=ctx);
@@ -146,7 +147,7 @@ export const club={
           const items=parseMenu(await f.text());preview={items,name:f.name,groups:changes(items,data().menu,Object.values(menus()).flat())};
         }catch(err){toast(err.message);}render();
       }
-      if(el.tagName==='SELECT'&&el.dataset.draft){draft[el.dataset.draft]=el.value;render();}
+      if(el.tagName==='SELECT'&&el.dataset.draft){if(el.dataset.draft==='member'&&page==='taste')draft={};draft[el.dataset.draft]=el.value;render();}
     });
     document.addEventListener('click',async e=>{
       const b=e.target.closest('[data-club]');if(!b||busy)return;
@@ -291,3 +292,116 @@ hooks.push((main,view)=>{
 });
 homeLinks.push(()=>`<div class="club shortcuts">${nav('Browse & save','browse')}${nav('Menu updates','manage')}</div>`);
 export {near,untappd};
+
+
+/* 4C — personal tasting notes and explanations. */
+const flavors=['Crisp','Citrus','Fruity','Malty','Roasted','Chocolate','Coffee','Sour','Sweet','Hoppy','Spiced','Floral','Smoky','Bitter','Funky','Smooth','Watery'];
+const values={love:2,like:1,neutral:0,dislike:-1,hate:-2};
+const tags=s=>[...new Set(String(s||'').split(',').map(t=>normalize(t)).filter(Boolean))];
+const tasteKey=(dr,m)=>'taste:'+dr+':'+id(m);
+function flavorTags(m){
+  const words=normalize([m.name,m.listing,m.notes,meta(m).tags].join(' ')).split(' ');
+  return [...new Set([...tags(meta(m).tags),...flavors.map(normalize).filter(f=>words.includes(f))])];
+}
+function summarize(rows,dr,lookup){
+  const stats={styles:new Map(),brewers:new Map(),flavors:new Map(),rated:0,seen:new Set()};
+  function add(map,k,n){
+    if(!k)return;
+    const v=map.get(k)||{sum:0,count:0};v.sum+=n;v.count++;map.set(k,v);
+  }
+  for(const h of rows){
+    const k=id(h);stats.seen.add(k);
+    if(!Object.hasOwn(values,h.rating))continue;
+    stats.rated++;
+    const m=lookup.get(k)||h,score=values[h.rating];
+    add(stats.styles,flavorFamily(m),score);add(stats.brewers,normalize(h.brewery),score);
+    const personal=read(tasteKey(dr,h)).tags||[];
+    for(const t of new Set([...flavorTags(m),...personal.map(normalize)]))add(stats.flavors,t,score);
+  }
+  return stats;
+}
+const modes=['Best match','Safe bet','Something different','Surprise me','Best value','Lower ABV'];
+function picks(person,mode,lookup=catalog()){
+  const people=person==='Both'?members():[person],dv=derived();
+  const profiles=people.map(dr=>({dr,pref:read('pref:'+dr),stats:summarize(dv.history[dr],dr,lookup)}));
+  const score=(map,k)=>{const a=map.get(k);return a?a.sum/(a.count+2):0;};
+  const result=[];
+  for(const m of data().menu){
+    const cost=price(m.price),style=flavorFamily(m),brew=normalize(m.brewery),ft=flavorTags(m);
+    if(meta(m).unavailable||isNonAlcoholic(m)||(mode==='Lower ABV'&&!(parseFloat(m.abv)<=4.5))||(mode==='Best value'&&cost==null))continue;
+    const ranks=[],why=[];let skip=false;
+    for(const {dr,pref,stats} of profiles){
+      const text=normalize([m.name,m.brewery,m.listing,style,m.notes,ft.join(' ')].join(' '));
+      if(hasList(dr,m,'Avoid')||tags(pref.exclude).some(x=>text.includes(x))||
+        (pref.max&& (cost==null||cost>Number(pref.max)))||
+        (pref.cider==='Hide'&&/cider|seltzer/i.test(style+' '+m.section))||
+        (pref.repeat!=='Include'&&(stats.seen.has(id(m))||dv.tried[dr].has(m.key)))){skip=true;break;}
+      const s=score(stats.styles,style),b=score(stats.brewers,brew);
+      const f=ft.length?ft.reduce((sum,t)=>sum+score(stats.flavors,t),0)/ft.length:0;
+      const wish=hasList(dr,m,'Want to try')||hasList('Both',m,'Want to try');
+      const favorite=tags(pref.prefer).find(x=>text.includes(x));
+      const count=stats.styles.get(style)?.count||0;
+      if(mode==='Safe bet'&&s<=0&&b<=0&&!favorite&&!wish){skip=true;break;}
+      if(mode==='Something different'&&count>2){skip=true;break;}
+      const reasons=[];
+      if(favorite)reasons.push('matches '+favorite);
+      if(wish)reasons.push('on wishlist');
+      if(s>0)reasons.push(style+' · '+count+' rated');
+      if(b>0)reasons.push('liked this brewery');
+      if(f>0)reasons.push('flavor overlap');
+      if(s<0)reasons.push('mixed or negative style ratings');
+      why.push(dr+' — '+(reasons.join(', ')||'limited evidence'));
+      ranks.push(.30*s+.25*f+.15*b+.15*(favorite?1:0)+.10*(wish?1:0)+.05*(m.isNew?1:0));
+    }
+    if(skip)continue;
+    const low=Math.min(...ranks),avg=ranks.reduce((a,b)=>a+b,0)/ranks.length;
+    result.push({m,why,score:mode==='Surprise me'?Math.random():low*.65+avg*.35-(mode==='Best value'?cost*.08:0)});
+  }
+  return result.sort((a,b)=>b.score-a.score);
+}
+const meter=(label,count,total)=>`<div><div class="title-row"><span>${esc(label)}</span><b>${esc(count)}</b></div><div class="meter"><i style="width:${Math.max(0,Math.min(100,100*count/Math.max(1,total)))}%"></i></div></div>`;
+const textarea=(key,label,value)=>`<label class="field"><span>${esc(label)}</span><textarea rows="3" maxlength="1500" data-draft="${key}">${esc(draft[key]??value??'')}</textarea></label>`;
+links.unshift(['Taste profiles','taste'],['Recommendations','picks']);
+extensions.push(m=>{
+  const v=read(tasteKey(who,m)),chosen=draft.descriptors||v.tags||[];
+  return section(who+' · Tasting notes',note('Saved per member and beer. Change the rating for an individual visit in History.')+
+    `<div class="chips">${flavors.map(t=>toggle(t,'tag',t,chosen.includes(t))).join('')}</div>`+
+    select('again','Order again?',['Unsure','Yes','Maybe','No'],v.again||'Unsure')+
+    textarea('notes','Notes',v.notes)+btn('Save tasting notes','tasteSave'));
+});
+actions.tag=t=>{
+  const chosen=new Set(draft.descriptors||read('taste:'+who+':'+selected).tags||[]);
+  chosen.has(t)?chosen.delete(t):chosen.add(t);
+  draft.descriptors=[...chosen];render();
+};
+actions.tasteSave=async()=>{
+  const k='taste:'+who+':'+selected,v=read(k);
+  await save(k,{tags:draft.descriptors??v.tags??[],notes:draft.notes??v.notes??'',again:draft.again??v.again??'Unsure'});
+};
+pages.taste=()=>{
+  const dr=draft.member||user(),v=read('pref:'+dr),lookup=catalog(),history=derived().history[dr],s=summarize(history,dr,lookup);
+  const rank=(map)=>[...map].sort((a,b)=>b[1].sum/(b[1].count+2)-a[1].sum/(a[1].count+2)).slice(0,8)
+    .map(([label,a])=>note(label+' · '+a.count+' rated · '+(a.sum>0?'Positive':a.sum<0?'Negative':'Mixed or neutral'))).join('')||note('Rate matching beers to see results.');
+  return `<h2>Taste profiles</h2>${select('member','Member',members(),dr)}
+    ${section('Rating coverage',meter('Rated out of '+history.length,s.rated,history.length)+note('Ranked by ratings with smaller samples weighted less.')+rank(s.styles))}
+    ${section('Breweries',rank(s.brewers))}${section('Flavors',rank(s.flavors)+note('Based on tasting tags and words in beer listings. These are clues, not verified ingredients.'))}
+    ${section('Recommendation settings',field('prefer','Prefer · comma separated',v.prefer)+field('exclude','Avoid styles, flavors or breweries',v.exclude)+field('max','Price ceiling ($)',v.max,'number','min="0" step=".01"')+select('cider','Ciders & seltzers',['Show','Hide'],v.cider||'Show')+select('repeat','Previously tried',['Hide','Include'],v.repeat||'Hide')+btn('Save preferences','prefSave')+note('Requires a connection. Check allergens with staff.'))}`;
+};
+actions.prefSave=async()=>{
+  const dr=draft.member||user(),v=read('pref:'+dr);
+  if(draft.max&&!(Number(draft.max)>=0))throw Error('Check your price limit.');
+  const next={...v};for(const f of ['prefer','exclude','max','cider','repeat'])if(f in draft)next[f]=draft[f];
+  await save('pref:'+dr,next);draft.member=dr;render();
+};
+pages.picks=()=>{
+  const person=draft.member||user(),mode=draft.mode||modes[0];
+  const results=picks(person,mode);
+  return `<h2>Find a match</h2><div class="shortcuts">${select('member','For',[...members(),'Both'],person)}${select('mode','Approach',modes,mode)}</div>
+  ${note('Shared picks favor the lower preference score. Avoid lists and price caps apply to every mode. Lower ABV includes known strengths up to 4.5%.')}
+  ${nav('Adjust preferences','taste')}
+  ${mode==='Surprise me'?btn('Shuffle','shuffle'):''}
+  ${results.length?results.slice(0,6).map(({m,why})=>section(m.brewery,detailButton(m,[m.price,m.abv?parseFloat(m.abv)+'%':''].filter(Boolean).join(' · '))+why.map(note).join(''))).join(''):note('No eligible matches. Change the approach or review preferences.')}`;
+};
+actions.shuffle=()=>render();
+homeLinks.push(()=>nav('Find a match for James, Rachel or both','picks'));
+export {picks,summarize};

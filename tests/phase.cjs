@@ -55,4 +55,19 @@ const checks=await p.evaluate(async()=>{const {untappd,near}=await import('./js/
 assert.deepEqual(checks,[true,'https://untappd.com/search?q=X%20A%20%26%20B']);
 console.log('4B PASS search, member lists, navigation, direct and fallback Untappd links, unsafe link rejection');
 
+await p.setViewportSize({width:320,height:810});
+await nav('log');await p.fill('#q','Ale 2');await act('pick');await p.locator('[data-action=rate][data-val=neutral]').first().click();
+assert.equal(await p.locator('[data-val=neutral][aria-pressed=true]').count(),1);
+await option('beer');await option('tag');await fld('notes').fill('Fruity <script>');await option('tasteSave');
+await p.waitForFunction(()=>JSON.parse(localStorage.getItem('mbl.data')).club.records['taste:James:test|ale 2']);
+await nav('more');await feature('taste');await fld('max').fill('4');await option('prefSave');
+await p.waitForFunction(()=>JSON.parse(localStorage.getItem('mbl.data')).club.records['pref:James']?.value.max==='4');
+await nav('more');await feature('picks');assert.equal(await p.locator('[data-club=beer]').count(),0);
+await fld('member').selectOption('Both');assert.equal(await p.locator('[data-club=beer]').count(),0);
+await fld('member').selectOption('Rachel');assert.ok(await p.locator('[data-club=beer]').count()>0);
+await fld('mode').selectOption('Lower ABV');assert.equal(await p.locator('[data-club=beer]').count(),0);
+await fld('mode').selectOption('Best value');await option('beer');await p.locator('[data-club=list][data-v=Avoid]').click();await p.waitForSelector('[data-v=Avoid][aria-pressed=true]');
+await option('back');assert.equal(await fld('member').inputValue(),'Rachel');
+console.log('4C PASS neutral rating, tasting notes, preferences, shared exclusions, low ABV and member switching');
+
 assert.equal(errors.length,0);}finally{await browser.close()}})().catch(e=>{console.error(e);process.exitCode=1});

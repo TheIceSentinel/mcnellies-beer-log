@@ -1044,7 +1044,7 @@ document.addEventListener('click', (ev) => {
     case 'unmerge': unmerge(key, Number(val), Number(btn.dataset.entry)); break;
     case 'rep-same': decideRepeat(key, Number(val), 'same'); break;
     case 'rep-diff': decideRepeat(key, Number(val), 'different'); break;
-    case 'pickme': pickBeer(); break;
+    case 'pickme': club.recommend(); break;
     case 'special':
       state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
       state.manual = false; render(); $('#results')?.scrollIntoView({ block: 'nearest' }); break;
