@@ -42,6 +42,7 @@ export class SheetsAdapter {
     this.timeoutMs = timeoutMs;
   }
 
+  club(payload) { return this.#call('club',payload); }
   load() { return this.#call('bootstrap', {}); }
   logEntries(entries) { return this.#call('log', { entries }); }
   saveAlias(alias) { return this.#call('alias', { alias }); }

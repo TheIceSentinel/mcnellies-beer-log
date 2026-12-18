@@ -207,3 +207,20 @@ h2 { margin: 0; font: 700 26px/1.2 var(--serif); }
 .chip,.linkish,.secondary,.failed-row button { min-height:44px }
 :focus-visible { outline:3px solid var(--brass-hi); outline-offset:3px }
 @media(max-width:480px){input,select{font-size:16px}.nav a{min-width:0}.members{gap:8px}}
+.club {overflow-wrap:anywhere}
+.club a,.club summary,.club .detail {color:var(--brass-hi);font-weight:600;cursor:pointer;padding:10px 0;display:block}
+.club summary{list-style:inside disclosure-closed;border-top:1px solid var(--line)}
+.club details[open]>summary{list-style:inside disclosure-open}
+.club input,.club select,.club textarea {color:var(--ink);background:var(--deep);border:1px solid var(--line);border-radius:9px;padding:11px;font:inherit;min-width:0;width:100%;max-width:100%}
+.shortcuts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(142px,100%),1fr));gap:9px}
+.club .secondary,.shortcuts button{height:auto;white-space:normal;line-height:1.35;padding:12px}
+.club .entry {display:block;text-align:left;padding:13px 0;width:100%;border:0;border-bottom:1px solid var(--line);color:var(--ink);background:none}
+.club .entry strong,.club .entry small{display:block}
+.club .entry small{color:var(--muted);margin-top:6px;font-size:14px}
+.club .entry strong{font: bold 18px var(--serif)}
+.club .member {min-width:0}
+.club .meter{height:7px;background:var(--deep);border-radius:5px;overflow:hidden}
+.club .meter i{display:block;height:100%;background:var(--brass)}
+.club .active{border-color:var(--brass);color:var(--brass-hi);background:var(--surface)}
+.club .chip{padding:9px 12px}
+@media print{header,nav,.club button{display:none!important}body,.club .note{background:white;color:black}}

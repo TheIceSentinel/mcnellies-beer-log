@@ -1,0 +1,43 @@
+﻿const {chromium}=require('playwright-core'), fs=require('fs'), assert=require('node:assert/strict');
+(async()=>{
+const browser=await chromium.launch({channel:'chrome',headless:true});
+try{
+let errors=[],calls=[],reject=false;
+const h={name:'Sample',brewery:'Test',date:'2026-12-10',row:2,rating:'love',pour:'',abv:''};
+const data={ok:true,version:4,drinkers:['James','Rachel'],history:{James:[h],Rachel:[]},aliases:[],user:{drinker:'James'},menu:['LR','BA','DR','MT','AB','TF','FB'].map((style,i)=>({style,key:'k'+i,brewery:'Test',name:i?'Ale '+i:'Sample',category:'Oklahoma',section:'Draught',abv:'5%',price:'$5',isNew:true}))};
+const p=await browser.newPage({viewport:{width:375,height:812},serviceWorkers:'block'});
+p.setDefaultTimeout(10000);
+p.on('pageerror',e=>{console.log(e.stack);errors.push(e)});
+await p.route('**/*',async route=>{
+ const u=new URL(route.request().url());
+ if(u.hostname==='script.google.com'){
+ const b=route.request().postDataJSON(); calls.push(b);
+ if(b.action==='club')return route.fulfill({json:{ok:true,rev:b.rev+1}});if(reject && b.action==='log')return route.fulfill({json:{ok:false,error:'bad_request',message:'Check name'}});return route.fulfill({json:b.action==='bootstrap'?data:{ok:true,results:b.entries?.map(x=>({id:x.id,status:'saved'}))}})}
+ if(u.hostname!=='localhost')return route.abort();
+ const path='.'+u.pathname;
+ if(path==='./js/auth.js')return route.fulfill({contentType:'text/javascript',body:'export const tokenFresh=()=>true,getIdToken=()=>"fake",currentUser=()=>null,onAuthChange=()=>{},renderSignInButton=async()=>{},promptSilently=()=>{},signOut=()=>{};'});
+ return fs.existsSync(path)?route.fulfill({path}):route.abort();
+});
+await p.addInitScript(()=>{if(!localStorage.getItem('seed')){localStorage.setItem('seed','1');localStorage.setItem('mbl.extras',JSON.stringify([{id:'held',who:'Both',brewery:'Test',name:'Sample',date:'2026-12-10',pour:12,abv:5}]))}});
+const q=()=>p.evaluate(()=>JSON.parse(localStorage.getItem('mbl.queueV18'))),nav=v=>p.click('#nav [data-val="'+v+'"]'),act=v=>p.click('[data-action="'+v+'"]');
+const feature=val=>p.click('[data-club=page][data-v="'+val+'"]'),option=val=>p.click('[data-club="'+val+'"]');
+data.version=5;data.club={records:{},menus:{'2026-12':data.menu},backups:[]};
+await p.goto('http://localhost/index.html');await p.waitForSelector('.members');
+const menuChecks=await p.evaluate(async()=>{
+ const {parseMenu,changes,price}=await import('./js/club.js');
+ const sample='Beer Name,Brewery,Style Code,Section,Price ($)\n"A, B",Hop,LR,Draught,6\nZero,Test,NA,Non-Alcoholics,4';
+ const items=parseMenu(sample);let rejected=0;
+ for(const input of [sample+'\n"A, B",Hop,LR,Draught,6','Bad\nTest',sample.replace(',6',',oops')])try{parseMenu(input)}catch{rejected++}
+ return [items.length,items[0].name,changes(items,[],items).Returning.length,rejected,price(''),price('$5.50')];
+});
+assert.deepEqual(menuChecks,[1,'A, B',1,3,null,5.5]);
+for(const width of [320,390,1240]){
+ await p.setViewportSize({width,height:810});
+ for(const tab of ['health','manage','backups']){
+  await nav('more');await feature(tab);await p.waitForSelector('.club h3');
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),tab+width);
+ }
+}
+console.log('4A PASS archive, health, exports, menu validation and mobile layouts');
+
+assert.equal(errors.length,0);}finally{await browser.close()}})().catch(e=>{console.error(e);process.exitCode=1});

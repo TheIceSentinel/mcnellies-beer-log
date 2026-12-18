@@ -13,3 +13,29 @@ ctx.CacheService={getScriptCache:()=>({get(){},put(){}})};ctx.prop_=()=> 'Mock';
 ctx.SpreadsheetApp={openById:()=>({getSheetByName:()=>({getDataRange:()=>({getDisplayValues:()=>structuredClone(rows)})})})};
 assert.equal(ctx.readMenu_().length,1);rows[0][1]='Missing';assert.throws(()=>ctx.readMenu_());
 console.log('PASS backend validation, safe v4 headers, menu exclusions and missing style column')
+const tabs={},db={getSheetByName:n=>tabs[n],insertSheet:n=>{
+ const values=[];
+ return tabs[n]={getLastRow:()=>values.length,appendRow:r=>values.push(r),setFrozenRows(){},
+ getRange:(a,b,count,len)=>({setNumberFormat(){},setValues(v){values.splice(a-1,count,...v);return this},setFontWeight(){},getValues(){return values.slice(a-1,a+count).map(r=>r.slice(b-1,b+len-1))}})};
+},copy:()=>({getSheetByName:n=>tabs[n],getId:()=>'copy'})};
+ctx.SpreadsheetApp={getActive:()=>db,flush(){}};
+ctx.Utilities={formatDate:()=> '2026-12-17',base64Encode:()=> 'hash',computeDigest:()=>[],DigestAlgorithm:{SHA_256:1}};
+ctx.LockService={getScriptLock:()=>({waitLock(){},tryLock:()=>true,releaseLock(){}})};
+ctx.ensureTab_(db,'ClubRecords',['Key'],false);
+const many=Array.from({length:301},(_,i)=>({name:'Beer '+i,section:'Draught',brewery:'One',style:'AB'}));
+ctx.archiveMonth_(db,'2026-12',many);
+assert.equal(ctx.clubData_(db).menus['2026-12'].length,301);
+const james={drinker:'James'},rachel={drinker:'Rachel'};
+const put={key:'taste:James:x',rev:0,value:{note:'Test'}};
+assert.equal(ctx.clubWrite_(put,james).rev,1);
+assert.throws(()=>ctx.clubWrite_(put,rachel),/Updated elsewhere/);
+assert.equal(ctx.clubWrite_({...put,rev:1},rachel).rev,2);
+const update={kind:'menu',month:'2027-01',items:many};
+assert.throws(()=>ctx.clubWrite_(update,rachel),/Only James/);
+ctx.clubWrite_(update,james);assert.throws(()=>ctx.clubWrite_(update,james),/later month/);
+assert.equal(ctx.clubData_(db).backups.length,1);
+const props={};ctx.PropertiesService={getScriptProperties:()=>({getProperty:k=>props[k],setProperties:o=>Object.assign(props,o)})};
+for(let i=0;i<2;i++)ctx.dailyClub_(db,ctx.clubData_(db),[],[]);
+assert.equal(ctx.clubData_(db).backups.length,2);
+assert.equal(ctx.validateRating_('neutral'),'neutral');
+console.log('PASS v5 monthly archive, revision conflicts, backup frequency, access and neutral rating');

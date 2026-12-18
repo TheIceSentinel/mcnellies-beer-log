@@ -21,9 +21,9 @@ const LOG_HEADERS = ['Entry ID', 'Logged At', 'Drinker', 'Date', 'Brewery', 'Nam
 const ALIAS_HEADERS = ['History Brewery', 'History Name', 'Menu Key', 'Verdict', 'Decided By', 'Decided At'];
 const EXCLUDED_MENU_SECTIONS = ['beer mixes', 'non-alcoholics']; // v4: non-alcoholic items aren't part of the club
 const MAX_ENTRIES_PER_CALL = 50;
-const API_VERSION = 4;
+const API_VERSION = 5;
 /** Ratings live in column D of each drinker's tab. Blank means neutral. */
-const RATING_WORDS = { love: 'Love', like: 'Like', dislike: 'Dislike', hate: 'Hate' };
+const RATING_WORDS = { neutral: 'Neutral', love: 'Love', like: 'Like', dislike: 'Dislike', hate: 'Hate' };
 const RATING_HEADER = 'Rating';
 // v4: what was poured, when the menu doesn't say or you had a different size (columns E and F).
 const POUR_HEADER = 'Pour (oz)';
@@ -50,6 +50,7 @@ function doPost(e) {
     switch (req.action) {
       case 'bootstrap':
         return json_(Object.assign({ ok: true, version: API_VERSION, user: user }, bootstrap_()));
+      case 'club': return json_(Object.assign({ok:true},clubWrite_(req,user)));
       case 'log':
         return json_(Object.assign({ ok: true }, logEntries_(req.entries, user)));
       case 'alias':
@@ -104,11 +105,14 @@ function bootstrap_() {
   const ss = SpreadsheetApp.getActive();
   const history = {};
   DRINKERS.forEach(function (d) { history[d] = readHistory_(ss, d); });
+  const club=clubData_(ss), aliases=readAliases_(ss);
+  const latest=Object.keys(club.menus).sort().pop();
+  try {dailyClub_(ss,club,history,aliases);} catch(e){club.warning='Automatic backup failed. Try a manual backup.';}
   return {
-    drinkers: DRINKERS,
+    club:club, drinkers: DRINKERS,
     history: history,
-    menu: readMenu_(),
-    aliases: readAliases_(ss),
+    menu: latest ? club.menus[latest] : readMenu_(),
+    aliases: aliases,
     serverTime: new Date().toISOString()
   };
 }
@@ -579,4 +583,128 @@ function migrateCentennial() {
     if (before !== snapshot()) throw Error('Unexpected history difference');
     console.log('Verified v4. Rows '+JSON.parse(before).map(function(h){return h.length;}).join('/')+', menu '+menu.length);
   } finally { lock.releaseLock(); }
+}
+
+
+/* Phase 4. Immutable monthly menus and revision-checked shared records.
+   The original history columns A:F and alias rules stay intact. */
+const CLUB_FIELDS = ['Key','Revision','JSON','Updated','Member'];
+const MENU_FIELDS = ['Month','Part','Parts','Listings','JSON'];
+function clubRows_(ss,tab,n) {
+  const sh=ss.getSheetByName(tab);
+  return !sh || sh.getLastRow()<2 ? [] : sh.getRange(2,1,sh.getLastRow()-1,n).getValues();
+}
+function clubData_(ss) {
+  const records={};
+  clubRows_(ss,'ClubRecords',3).forEach(function(r){records[r[0]]={rev:r[1],value:JSON.parse(r[2])};});
+  const menus={};
+  clubRows_(ss,'MenuHistory',5).forEach(function(r){
+    if(!/^\d{4}-\d{2}$/.test(r[0])) throw Error('Invalid menu month');
+    const rows=menus[r[0]] || (menus[r[0]]=[]);
+    rows.push.apply(rows,JSON.parse(r[4]));
+    if(r[1]===r[2] && rows.length!==r[3]) throw Error('Incomplete menu archive');
+  });
+  return {records:records,menus:menus,backups:clubRows_(ss,'BackupLog',3).slice(-30).reverse()};
+}
+function archiveMonth_(ss,month,items) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !Array.isArray(items) || !items.length || items.length>1200)
+    throw apiError_('bad_request','Check month and menu size');
+  const clean=items.map(function(m){
+    const row={};
+    ['name','brewery','section','style','category','listing','origin','price','abv','volumeOz','notes'].forEach(function(k){
+      row[k]=String(m[k]==null?'':m[k]).trim();
+      if(row[k].length>1000) throw apiError_('bad_request','Menu field too long');
+    });
+    if(!row.name || !row.section || /^(beer mixes|non-alcoholics?)$/i.test(row.section)) throw apiError_('bad_request','Invalid menu row');
+    row.key=menuKey_(row.brewery,row.name);
+    row.isNew=m.isNew===true;return row;
+  });
+  const groups=[];let chunk=[];
+  clean.forEach(function(row){
+    if(JSON.stringify(chunk).length>34000){groups.push(chunk);chunk=[];}
+    chunk.push(row);
+  });
+  groups.push(chunk);
+  const sh=ensureTab_(ss,'MenuHistory',MENU_FIELDS,false);
+  const rows=groups.map((g,i)=>[month,i+1,groups.length,clean.length,JSON.stringify(g)]);
+  sh.getRange(sh.getLastRow()+1,1,rows.length,1).setNumberFormat('@');
+  sh.getRange(sh.getLastRow()+1,1,rows.length,5).setValues(rows);
+}
+function backupClub_(ss,reason) {
+  SpreadsheetApp.flush();
+  const date=Utilities.formatDate(new Date(),'America/Chicago','yyyy-MM-dd HH:mm:ss');
+  const file=ss.copy('Centennial Club · '+date+' · '+reason);
+  for(const name of DRINKERS.concat(['Aliases','_Log','MenuHistory','ClubRecords'])){
+    const old=ss.getSheetByName(name);
+    if(old && old.getLastRow()!==file.getSheetByName(name).getLastRow()) throw Error('Backup verification failed');
+  }
+  ensureTab_(ss,'BackupLog',['Timestamp','Reason','Workbook'],false).appendRow([date,reason,file.getId()]);
+  return file.getId();
+}
+function initializeClub() {
+  const ss=SpreadsheetApp.getActive();
+  if(ss.getName()!=='McNellies Challenge') throw Error('Unexpected workbook');
+  const lock=LockService.getScriptLock(); lock.waitLock(20000);
+  try{
+    const before=JSON.stringify(DRINKERS.map(d=>readHistory_(ss,d)));
+    const live=readMenu_();
+    if(!live.length) throw Error('Empty menu');
+    if(!ss.getSheetByName('MenuHistory')){
+      const menuBook=SpreadsheetApp.openById(prop_('MENU_SPREADSHEET_ID',true));
+      const saved=menuBook.copy('Centennial menu before Phase 4 · '+new Date().toISOString());
+      if(saved.getSheets().length!==menuBook.getSheets().length) throw Error('Menu backup failed');
+      console.log('Menu backup '+saved.getId());
+      backupClub_(ss,'Before Phase 4');
+    }
+    if(!clubData_(ss).menus['2026-12']) archiveMonth_(ss,'2026-12',live);
+    ensureTab_(ss,'ClubRecords',CLUB_FIELDS,false);
+    const club=clubData_(ss);
+    if(club.menus['2026-12'].length!==live.length || before!==JSON.stringify(DRINKERS.map(d=>readHistory_(ss,d)))) throw Error('Migration mismatch');
+    console.log('Verified '+live.length+' listings and histories '+JSON.parse(before).map(x=>x.length).join('/'));
+  }finally{lock.releaseLock();}
+}
+function clubWrite_(req,user){
+  const ss=SpreadsheetApp.getActive(),lock=LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh=ss.getSheetByName('ClubRecords');
+    if(!sh) throw Error('Initialize Club first');
+    if(req.kind==='backup') return {id:backupClub_(ss,'Manual')};
+    if(req.kind==='menu'){
+      if(user.drinker!=='James') throw apiError_('forbidden','Only James can publish a menu');
+      const months=Object.keys(clubData_(ss).menus).sort();
+      if(!months.length || String(req.month)<=months.pop()) throw apiError_('conflict','Choose a later month');
+      backupClub_(ss,'Before menu');
+      archiveMonth_(ss,req.month,req.items);
+      return {month:req.month};
+    }
+    const key=String(req.key||''), encoded=JSON.stringify(req.value);
+    if(!/^(list|taste|pref|visit|goal|meta|filter|review):[^\r\n]{1,420}$/.test(key) || !encoded || encoded.length>24000 ||
+       !req.value || typeof req.value!=='object' || Array.isArray(req.value)) throw apiError_('bad_request','Invalid record');
+    const all=clubRows_(ss,'ClubRecords',3),i=all.findIndex(r=>r[0]===key);
+    const rev=i<0?0:Number(all[i][1]);
+    if(req.rev!==rev) throw apiError_('conflict','Updated elsewhere. Sync and review first.');
+    const row=[key,rev+1,encoded,new Date(),user.drinker];
+    if(i>=0) sh.getRange(i+2,1,1,5).setValues([row]); else sh.appendRow(row);
+    SpreadsheetApp.flush();
+    return {rev:rev+1};
+  }finally{lock.releaseLock();}
+}
+// A full recovery point on the first sync following changes each Chicago day.
+function dailyClub_(ss,club,history,aliases){
+  if(!ss.getSheetByName('ClubRecords')) return;
+  const props=PropertiesService.getScriptProperties();
+  const day=Utilities.formatDate(new Date(),'America/Chicago','yyyy-MM-dd');
+  if(props.getProperty('CLUB_DAY')===day)return;
+  const digest=Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+    JSON.stringify([history,aliases,club.records,Object.keys(club.menus)])));
+  if(props.getProperty('CLUB_HASH')===digest)return;
+  const lock=LockService.getScriptLock();if(!lock.tryLock(1000))return;
+  try{
+    if(props.getProperty('CLUB_DAY')!==day){
+      const id=backupClub_(ss,'Daily');
+      props.setProperties({CLUB_DAY:day,CLUB_HASH:digest});
+      club.backups.unshift([day,'Daily',id]);
+    }
+  }finally{lock.releaseLock();}
 }

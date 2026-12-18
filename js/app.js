@@ -1,3 +1,4 @@
+import { club } from './club.js';
 import { CONFIG } from './config.js';
 import { SheetsAdapter, newEntryId } from './data/data-layer.js';
 import { getIdToken, currentUser, tokenFresh, onAuthChange, renderSignInButton, promptSilently, signOut } from './auth.js';
@@ -171,7 +172,7 @@ async function sync({ full = true } = {}) {
     }
     if (full || ready.length) {
       const d = await api.load();
-      state.data = { drinkers: d.drinkers, history: d.history, menu: d.menu.filter(m => !isNonAlcoholic(m)), aliases: d.aliases, user: d.user, version: d.version ?? 0 };
+      state.data = { club:d.club, drinkers: d.drinkers, history: d.history, menu: d.menu.filter(m => !isNonAlcoholic(m)), aliases: d.aliases, user: d.user, version: d.version ?? 0 };
       state.lastSync = Date.now();
       store.set('data', state.data);
       store.set('lastSync', state.lastSync);
@@ -969,6 +970,7 @@ function moreView(dv) {
     <button class="secondary" data-action="go" data-val="repeats">Review repeats</button></div>`;
 }
 
+club.connect({state,derived,render,api,toast,scheduleSync,barNight,esc,fmtDate});
 function render() {
   const st = statusText();
   $('#status').className = `status ${st.cls}`;
@@ -991,6 +993,7 @@ function render() {
   document.querySelectorAll('#nav a').forEach(a => a.setAttribute('aria-current', a.dataset.val === (view === 'review' ? 'nottried' : view === 'repeats' || view === 'edit' ? 'history' : view === 'tonight' ? 'log' : view) ? 'page' : 'false'));
   const active = document.activeElement?.id;
   main.innerHTML = view === 'home' ? home(dv) : view === 'more' ? moreView(dv) : view === 'log' ? viewLog(dv) : view === 'nottried' ? viewNotTried(dv) : view === 'history' ? viewHistory(dv) : view === 'repeats' ? viewRepeats(dv) : view === 'tonight' ? viewDay(dv) : view === 'edit' ? viewEdit() : viewReview(dv);
+  club.decorate(main,view,dv);
   if (storageError) main.insertAdjacentHTML('afterbegin','<div class="notice bad" role="alert">Storage unavailable or changed in another tab. New logs are blocked. Keep this tab open and export your queue from More.</div>');
   if (active === 'q' || active === 'hq') { const el = $('#' + active); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
 }
@@ -1014,6 +1017,7 @@ document.addEventListener('click', (ev) => {
       if (key === 'who') { store.set('who', val); }
       render(); break;
     case 'go':
+      club.close();
       ev.preventDefault();
       state.view = val; store.set('view', val); window.scrollTo(0, 0); render(); break;
     case 'f-open': state.fOpen = state.fOpen === val ? null : val; render(); break;
@@ -1023,11 +1027,11 @@ document.addEventListener('click', (ev) => {
       const cur = new Set(state[k][fid] || []); cur.has(val) ? cur.delete(val) : cur.add(val);
       state[k] = { ...state[k], [fid]: [...cur] }; store.set(k, state[k]); state.histLimit = 120; render(); break; }
     case 'pour': { const oz = Number(val); state.pour = state.pour === oz ? null : oz; render(); break; }
-    case 'open-day': state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
+    case 'open-day': club.close(); state.day = val || null; state.view = 'tonight'; store.set('view', 'tonight'); window.scrollTo(0, 0); render(); break;
     case 'pick':
       state.rate={}; state.second='';
       state.selectedKey = state.selectedKey === key ? null : key; state.pour = null; state.abv = ''; render(); break;
-    case 'quicklog':
+    case 'quicklog': club.close();
       state.rate={}; state.pour=null; state.second=state.abv='';
       state.selectedKey = key; state.q = state.data.menu.find(m => m.key === key)?.name ?? '';
       state.view = 'log'; store.set('view', 'log'); state.manual = false; window.scrollTo(0, 0); render(); break;
